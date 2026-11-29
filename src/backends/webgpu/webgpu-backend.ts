@@ -923,6 +923,17 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend, GpuTrainin
       const pipelineStarted = this.onProfileEvent === undefined ? 0 : performance.now();
       try {
         const module = this.device.createShaderModule({ code, label: `${name}-shader` });
+        const compilationInfo = await module.getCompilationInfo();
+        const compilationErrors = compilationInfo.messages.filter((message) => message.type === 'error');
+        if (compilationErrors.length > 0) {
+          const diagnostics = compilationErrors.map((message) => {
+            const location = message.lineNum > 0
+              ? `line ${message.lineNum}, column ${message.linePos}`
+              : 'unknown location';
+            return `${location}: ${message.message}`;
+          }).join('\n');
+          throw new Error(`${name} WGSL compilation failed:\n${diagnostics}`);
+        }
         pipeline = await this.device.createComputePipelineAsync({
           layout: 'auto',
           compute: { module, entryPoint: 'main' },
@@ -935,7 +946,8 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend, GpuTrainin
       const validationError = await this.device.popErrorScope();
 
       if (creationError !== undefined) {
-        throw new Error(`Failed to create ${name} pipeline`, { cause: creationError });
+        const detail = creationError instanceof Error ? creationError.message : String(creationError);
+        throw new Error(`Failed to create ${name} pipeline: ${detail}`, { cause: creationError });
       }
 
       if (validationError !== null) {

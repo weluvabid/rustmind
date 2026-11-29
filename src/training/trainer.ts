@@ -345,9 +345,15 @@ export class Trainer {
     if (this.gpuTrainingActive) throw new Error('Cannot dispose GPU training state while training is active');
     const state = this.gpuTrainingStates.get(backend);
     if (state === undefined) return;
-    if (this.gpuStateDirty) await this.syncWebGPUStateInternal(backend);
-    this.gpuTrainingStates.delete(backend);
-    await this.disposeGpuTrainingState(state);
+    try {
+      if (this.gpuStateDirty) await this.syncWebGPUStateInternal(backend);
+    } finally {
+      // Disposal is a resource-lifecycle guarantee, not contingent on successful
+      // readback. If synchronization fails, the caller still receives that error,
+      // but the resident allocations must not remain leased indefinitely.
+      this.gpuTrainingStates.delete(backend);
+      await this.disposeGpuTrainingState(state);
+    }
   }
 
   /** Copies the resident parameters and AdamW moments to the checkpointable host state. */

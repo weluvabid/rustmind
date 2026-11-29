@@ -590,50 +590,53 @@ async function profileDeviceResidentTraining(
   backend.reset();
   collector.reset();
   collector.setPhase(`${id}:device-resident-training`);
-  const run = await trainer.trainWebGPU(dataset, WARMUPS + SAMPLES, backend, {
-    onStep: (result) => {
-      losses.push(result.loss);
-      gradientNorms.push(result.gradientNorm);
-    },
-    onStepTiming: (_result, elapsedMilliseconds) => samples.push(elapsedMilliseconds),
-  });
-  const elapsedMilliseconds = performance.now() - started;
-  const measured = samples.slice(WARMUPS);
-  const state = trainer.getState();
-  if (run.completedSteps !== WARMUPS + SAMPLES
-    || state.step !== run.completedSteps
-    || state.optimizer.step !== run.completedSteps) {
-    throw new Error(`${id}: device-resident training completed ${run.completedSteps} steps`);
+  try {
+    const run = await trainer.trainWebGPU(dataset, WARMUPS + SAMPLES, backend, {
+      onStep: (result) => {
+        losses.push(result.loss);
+        gradientNorms.push(result.gradientNorm);
+      },
+      onStepTiming: (_result, elapsedMilliseconds) => samples.push(elapsedMilliseconds),
+    });
+    const elapsedMilliseconds = performance.now() - started;
+    const measured = samples.slice(WARMUPS);
+    const state = trainer.getState();
+    if (run.completedSteps !== WARMUPS + SAMPLES
+      || state.step !== run.completedSteps
+      || state.optimizer.step !== run.completedSteps) {
+      throw new Error(`${id}: device-resident training completed ${run.completedSteps} steps`);
+    }
+    return {
+      id,
+      model: modelMetadata(config, model),
+      batchSize: 1,
+      sequenceLength: 64,
+      warmupSteps: WARMUPS,
+      measuredSteps: SAMPLES,
+      elapsedMilliseconds,
+      medianStepMilliseconds: summarize(measured).medianMilliseconds,
+      p95StepMilliseconds: summarize(measured).p95Milliseconds,
+      stepsPerSecond: SAMPLES / (measured.reduce((sum, value) => sum + value, 0) / 1000),
+      meanLoss: losses.slice(WARMUPS).reduce((sum, value) => sum + value, 0) / SAMPLES,
+      meanGradientNorm: gradientNorms.slice(WARMUPS).reduce((sum, value) => sum + value, 0) / SAMPLES,
+      optimizerUpdateLocation: 'device',
+      optimizerStep: state.optimizer.step,
+      deviceDataFlow: {
+        parameterTensors: model.parameters.length,
+        persistentParameterBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT,
+        persistentAdamWStateBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT * 2,
+        initialParameterAndOptimizerUploadBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT * 3,
+        gradientReadbackBytesPerStep: 0,
+        scalarReadbackBytesPerStep: 2 * Float32Array.BYTES_PER_ELEMENT,
+        stateSyncReadbackBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT * 3,
+        optimizerDispatchesPerStep: model.parameters.length,
+        gradientNormWorkgroupsPerStep: model.parameters.reduce((sum, parameter) => sum + Math.ceil(parameter.tensor.size / 256), 0),
+      },
+      backendEvents: collector.report(),
+    };
+  } finally {
+    await trainer.disposeWebGPUState(backend);
   }
-  await trainer.disposeWebGPUState(backend);
-  return {
-    id,
-    model: modelMetadata(config, model),
-    batchSize: 1,
-    sequenceLength: 64,
-    warmupSteps: WARMUPS,
-    measuredSteps: SAMPLES,
-    elapsedMilliseconds,
-    medianStepMilliseconds: summarize(measured).medianMilliseconds,
-    p95StepMilliseconds: summarize(measured).p95Milliseconds,
-    stepsPerSecond: SAMPLES / (measured.reduce((sum, value) => sum + value, 0) / 1000),
-    meanLoss: losses.slice(WARMUPS).reduce((sum, value) => sum + value, 0) / SAMPLES,
-    meanGradientNorm: gradientNorms.slice(WARMUPS).reduce((sum, value) => sum + value, 0) / SAMPLES,
-    optimizerUpdateLocation: 'device',
-    optimizerStep: state.optimizer.step,
-    deviceDataFlow: {
-      parameterTensors: model.parameters.length,
-      persistentParameterBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT,
-      persistentAdamWStateBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT * 2,
-      initialParameterAndOptimizerUploadBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT * 3,
-      gradientReadbackBytesPerStep: 0,
-      scalarReadbackBytesPerStep: 2 * Float32Array.BYTES_PER_ELEMENT,
-      stateSyncReadbackBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT * 3,
-      optimizerDispatchesPerStep: model.parameters.length,
-      gradientNormWorkgroupsPerStep: model.parameters.reduce((sum, parameter) => sum + Math.ceil(parameter.tensor.size / 256), 0),
-    },
-    backendEvents: collector.report(),
-  };
 }
 
 export async function runWebGPUProfileSuite(

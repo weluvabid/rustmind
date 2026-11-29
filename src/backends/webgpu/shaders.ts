@@ -1040,8 +1040,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     denominator += exp(logits[offset + column] - maximum);
   }
   let log_normalizer = maximum + log(denominator);
-  let target = u32(targets[row]);
-  row_losses[row] = log_normalizer - logits[offset + target];
+  let target_index = u32(targets[row]);
+  row_losses[row] = log_normalizer - logits[offset + target_index];
   for (var column = 0u; column < dims.vocabulary; column += 1u) {
     probabilities[offset + column] = exp(logits[offset + column] - maximum) / denominator;
   }
@@ -1062,8 +1062,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (index >= total) { return; }
   let row = index / dims.vocabulary;
   let column = index % dims.vocabulary;
-  let target = u32(targets[row]);
-  let one_hot = select(0.0, 1.0, column == target);
+  let target_index = u32(targets[row]);
+  let one_hot = select(0.0, 1.0, column == target_index);
   output[index] = (probabilities[index] - one_hot) * upstream[row];
 }
 `;
