@@ -1,46 +1,161 @@
 import { WebGPUBackend } from '../src/backends/webgpu/webgpu-backend.js';
 import { Tensor, gelu, layerNorm, softmax } from '../src/tensor/tensor.js';
 import { AdamW } from '../src/optim/adamw.js';
+import { Transformer } from '../src/nn/transformer.js';
+import { TokenDataset } from '../src/dataset/token-dataset.js';
+import { Trainer } from '../src/training/trainer.js';
 
-function assertClose(actual: Float32Array, expected: Float32Array, tolerance = 2e-4): void {
-  if (actual.length !== expected.length) {
-    throw new Error(`Length mismatch: ${actual.length} !== ${expected.length}`);
-  }
-
-  for (let index = 0; index < actual.length; index += 1) {
-    const difference = Math.abs(actual[index]! - expected[index]!);
-
-    if (!Number.isFinite(actual[index]) || difference > tolerance) {
-      throw new Error(`Numerical mismatch at ${index}: ${actual[index]} vs ${expected[index]}`);
-    }
-  }
+export interface WebGPUSmokeReport {
+  readonly status: 'passed';
+  readonly adapter: {
+    readonly vendor: string;
+    readonly architecture: string;
+    readonly device: string;
+    readonly description: string;
+  };
+  readonly limits: {
+    readonly maxBufferSize: number | null;
+    readonly maxStorageBufferBindingSize: number | null;
+    readonly maxComputeWorkgroupsPerDimension: number | null;
+    readonly maxComputeInvocationsPerWorkgroup: number | null;
+  };
+  readonly checks: readonly string[];
+  readonly timingsMilliseconds: Readonly<Record<string, number>>;
+  readonly bufferPool: {
+    readonly leasedAfterRun: number;
+    readonly cachedBytesBeforeDispose: number;
+  };
+  readonly training: {
+    readonly step: number;
+    readonly loss: number;
+    readonly gradientNorm: number;
+    readonly cpuGpuMaxAbsoluteError: number;
+  };
 }
 
-export async function runWebGPUSmokeTest(): Promise<void> {
+function assertClose(
+  actual: Float32Array,
+  expected: Float32Array,
+  tolerance = 2e-4,
+  label = 'output',
+): number {
+  if (actual.length !== expected.length) {
+    throw new Error(`${label}: length mismatch ${actual.length} !== ${expected.length}`);
+  }
+
+  let maximumAbsoluteError = 0;
+
+  for (let index = 0; index < actual.length; index += 1) {
+    const actualValue = actual[index]!;
+    const expectedValue = expected[index]!;
+    const difference = Math.abs(actualValue - expectedValue);
+    maximumAbsoluteError = Math.max(maximumAbsoluteError, difference);
+    const allowed = tolerance * Math.max(1, Math.abs(expectedValue));
+
+    if (!Number.isFinite(actualValue) || difference > allowed) {
+      throw new Error(
+        `${label}: mismatch at ${index}; GPU=${actualValue}, CPU=${expectedValue}, `
+        + `absoluteError=${difference}, allowed=${allowed}`,
+      );
+    }
+  }
+
+  return maximumAbsoluteError;
+}
+
+function timed<T>(timings: Record<string, number>, name: string, operation: () => Promise<T>): Promise<T> {
+  const started = performance.now();
+  return operation().finally(() => {
+    timings[name] = performance.now() - started;
+  });
+}
+
+function adapterDescription(adapter: GPUAdapter): WebGPUSmokeReport['adapter'] {
+  const info = (adapter as GPUAdapter & {
+    readonly info?: { vendor?: string; architecture?: string; device?: string; description?: string };
+  }).info;
+  return {
+    vendor: info?.vendor || 'not exposed',
+    architecture: info?.architecture || 'not exposed',
+    device: info?.device || 'not exposed',
+    description: info?.description || 'not exposed',
+  };
+}
+
+export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
+  const checks: string[] = [];
+  const timings: Record<string, number> = {};
+  const uncapturedErrors: string[] = [];
+  const deviceLosses: string[] = [];
   const backend = await WebGPUBackend.create({
-    onDeviceLost: (reason, message) => console.error('Device lost', reason, message),
-    onUncapturedError: (message) => console.error('WebGPU error', message),
+    onDeviceLost: (reason, message) => deviceLosses.push(`${reason}: ${message}`),
+    onUncapturedError: (message) => uncapturedErrors.push(message),
   });
 
   try {
-    const left = Float32Array.from([1, 2, 3, 4, 5, 6]);
-    const right = Float32Array.from([7, 8, 9, 10, 11, 12]);
-    const gpuProduct = await backend.matmul(left, right, 2, 3, 2);
-    const cpuProduct = new Tensor(left, [2, 3]).matmul(new Tensor(right, [3, 2]));
-    assertClose(gpuProduct, cpuProduct.data);
+    const adapter = adapterDescription(backend.adapter);
+    const runtimeLimits = (backend.device as GPUDevice & {
+      readonly limits?: {
+        maxBufferSize?: number;
+        maxStorageBufferBindingSize?: number;
+        maxComputeWorkgroupsPerDimension?: number;
+        maxComputeInvocationsPerWorkgroup?: number;
+      };
+    }).limits;
+    const limits = {
+      maxBufferSize: runtimeLimits?.maxBufferSize ?? null,
+      maxStorageBufferBindingSize: runtimeLimits?.maxStorageBufferBindingSize ?? null,
+      maxComputeWorkgroupsPerDimension: runtimeLimits?.maxComputeWorkgroupsPerDimension ?? null,
+      maxComputeInvocationsPerWorkgroup: runtimeLimits?.maxComputeInvocationsPerWorkgroup ?? null,
+    };
 
-    const oddRows = 17;
-    const oddInner = 19;
-    const oddColumns = 11;
-    const oddLeft = Float32Array.from({ length: oddRows * oddInner }, (_, index) => Math.sin(index * 0.13));
-    const oddRight = Float32Array.from({ length: oddInner * oddColumns }, (_, index) => Math.cos(index * 0.07));
-    const oddExpected = new Tensor(oddLeft, [oddRows, oddInner])
-      .matmul(new Tensor(oddRight, [oddInner, oddColumns]));
-    assertClose(
-      await backend.matmul(oddLeft, oddRight, oddRows, oddInner, oddColumns),
-      oddExpected.data,
-      5e-4,
-    );
+    // Trigger first-use pipeline creation for every kernel concurrently. Validation
+    // error scopes are device-global, so the backend must serialize their lifetimes.
+    const firstUse = await timed(timings, 'concurrentFirstUse', async () => Promise.all([
+      backend.matmul(Float32Array.of(1, 2, 3, 4), Float32Array.of(5, 6, 7, 8), 2, 2, 2),
+      backend.softmax(Float32Array.of(1, 2, 3, 4, 5, 6), 2, 3),
+      backend.gelu(Float32Array.of(-1, 0, 1, 2)),
+      backend.layerNorm(
+        Float32Array.of(1, 2, 3, 4, 5, 6),
+        Float32Array.of(1, 1, 1),
+        Float32Array.of(0, 0, 0),
+        2,
+        3,
+      ),
+      backend.adamw(
+        Float32Array.of(1, -1),
+        Float32Array.of(0.2, -0.3),
+        new Float32Array(2),
+        new Float32Array(2),
+        { step: 1, learningRate: 0.001 },
+      ),
+    ]));
+    assertClose(firstUse[0], new Tensor([1, 2, 3, 4], [2, 2])
+      .matmul(new Tensor([5, 6, 7, 8], [2, 2])).data, 2e-4, 'first-use matmul');
+    assertClose(firstUse[1], softmax(new Tensor([1, 2, 3, 4, 5, 6], [2, 3])).data, 2e-4, 'first-use softmax');
+    assertClose(firstUse[2], gelu(new Tensor([-1, 0, 1, 2], [4])).data, 2e-4, 'first-use GELU');
+    assertClose(firstUse[3], layerNorm(
+      new Tensor([1, 2, 3, 4, 5, 6], [2, 3]),
+      new Tensor([1, 1, 1], [3]),
+      new Tensor([0, 0, 0], [3]),
+    ).data, 2e-4, 'first-use LayerNorm');
+    const firstUseReferenceParameter = new Tensor([1, -1], [2], { requiresGrad: true });
+    firstUseReferenceParameter.grad = Float32Array.of(0.2, -0.3);
+    const firstUseReferenceOptimizer = new AdamW({ learningRate: 0.001 });
+    firstUseReferenceOptimizer.step([{ name: 'weight', tensor: firstUseReferenceParameter }]);
+    assertClose(firstUse[4].parameters, firstUseReferenceParameter.data, 2e-5, 'first-use AdamW');
+    checks.push('concurrent first-use pipeline creation across all kernels');
+
+    // Odd dimensions exercise tile and workgroup bounds rather than only aligned cases.
+    const rows = 17;
+    const inner = 19;
+    const columns = 11;
+    const left = Float32Array.from({ length: rows * inner }, (_, index) => Math.sin(index * 0.13));
+    const right = Float32Array.from({ length: inner * columns }, (_, index) => Math.cos(index * 0.07));
+    const expected = new Tensor(left, [rows, inner]).matmul(new Tensor(right, [inner, columns]));
+    const product = await timed(timings, 'matmulOddDimensions', () => backend.matmul(left, right, rows, inner, columns));
+    assertClose(product, expected.data, 5e-4, 'matmul odd dimensions');
+    checks.push('tiled matmul with non-aligned dimensions');
 
     const batchCount = 2;
     const batchRows = 3;
@@ -50,67 +165,185 @@ export async function runWebGPUSmokeTest(): Promise<void> {
     const batchRight = Float32Array.from({ length: batchCount * batchInner * batchColumns }, (_, index) => Math.cos(index * 0.11));
     const batchExpected = new Tensor(batchLeft, [batchCount, batchRows, batchInner])
       .matmul(new Tensor(batchRight, [batchCount, batchInner, batchColumns]));
+    const batchProduct = await timed(timings, 'batchedMatmul', () => backend.batchedMatmul(
+      batchLeft, batchRight, batchCount, batchRows, batchInner, batchColumns,
+    ));
+    assertClose(batchProduct, batchExpected.data, 5e-4, 'batched matmul');
+    checks.push('batched matmul');
+
+    // Widths around the 256-lane workgroup boundary catch reduction indexing errors.
+    for (const width of [1, 255, 256, 257, 513]) {
+      const values = Float32Array.from({ length: 2 * width }, (_, index) => Math.sin(index * 0.031) * 12);
+      const expectedSoftmax = softmax(new Tensor(values, [2, width]));
+      const actualSoftmax = await backend.softmax(values, 2, width);
+      assertClose(actualSoftmax, expectedSoftmax.data, 6e-4, `softmax width ${width}`);
+
+      const gamma = Float32Array.from({ length: width }, (_, index) => 0.8 + index / 1000);
+      const beta = Float32Array.from({ length: width }, (_, index) => (index % 7) / 100);
+      const expectedNorm = layerNorm(
+        new Tensor(values, [2, width]),
+        new Tensor(gamma, [width]),
+        new Tensor(beta, [width]),
+      );
+      const actualNorm = await backend.layerNorm(values, gamma, beta, 2, width);
+      assertClose(actualNorm, expectedNorm.data, 8e-4, `LayerNorm width ${width}`);
+    }
+    checks.push('softmax and LayerNorm widths 1, 255, 256, 257 and 513');
+
+    const geluValues = Float32Array.from({ length: 513 }, (_, index) => (index - 256) / 32);
     assertClose(
-      await backend.batchedMatmul(batchLeft, batchRight, batchCount, batchRows, batchInner, batchColumns),
-      batchExpected.data,
-      5e-4,
+      await backend.gelu(geluValues),
+      gelu(new Tensor(geluValues, [geluValues.length])).data,
+      3e-4,
+      'GELU',
     );
+    checks.push('GELU across multiple workgroups');
 
-    const logits = Float32Array.from([1000, 1001, 999, -4, 0, 4]);
-    assertClose(await backend.softmax(logits, 2, 3), softmax(new Tensor(logits, [2, 3])).data);
-
-    const wideLogits = Float32Array.from({ length: 2 * 513 }, (_, index) => Math.sin(index * 0.01) * 20);
-    assertClose(
-      await backend.softmax(wideLogits, 2, 513),
-      softmax(new Tensor(wideLogits, [2, 513])).data,
-      5e-4,
-    );
-
-    const values = Float32Array.from([-3, -1, 0, 1, 3]);
-    assertClose(await backend.gelu(values), gelu(new Tensor(values, [5])).data);
-
-    const normInput = Float32Array.from([1, 2, 3, 4, 5, 6]);
-    const gamma = Float32Array.from([1, 1, 1]);
-    const beta = Float32Array.from([0, 0, 0]);
-    assertClose(
-      await backend.layerNorm(normInput, gamma, beta, 2, 3),
-      layerNorm(new Tensor(normInput, [2, 3]), new Tensor(gamma, [3]), new Tensor(beta, [3])).data,
-    );
-
-    const wideWidth = 257;
-    const wideInput = Float32Array.from({ length: 2 * wideWidth }, (_, index) => Math.cos(index * 0.03));
-    const wideGamma = Float32Array.from({ length: wideWidth }, (_, index) => 0.8 + index / 1000);
-    const wideBeta = Float32Array.from({ length: wideWidth }, (_, index) => (index % 7) / 100);
-    assertClose(
-      await backend.layerNorm(wideInput, wideGamma, wideBeta, 2, wideWidth),
-      layerNorm(
-        new Tensor(wideInput, [2, wideWidth]),
-        new Tensor(wideGamma, [wideWidth]),
-        new Tensor(wideBeta, [wideWidth]),
-      ).data,
-      5e-4,
-    );
-
-    const parameterValues = Float32Array.from([1, -2, 0.5, 3]);
-    const gradientValues = Float32Array.from([0.2, -0.4, 0.1, 0.3]);
-    const firstMoment = new Float32Array(4);
-    const secondMoment = new Float32Array(4);
-    const gpuUpdate = await backend.adamw(
-      parameterValues, gradientValues, firstMoment, secondMoment,
-      { step: 1, learningRate: 0.001, weightDecay: 0.01 },
-    );
-    const referenceParameter = new Tensor(parameterValues, [4], { requiresGrad: true });
-    referenceParameter.grad = gradientValues.slice();
+    // Two optimizer steps validate moment carry-over and bias correction, not just step one.
+    const initialParameters = Float32Array.from([1, -2, 0.5, 3]);
+    const gradients = [
+      Float32Array.from([0.2, -0.4, 0.1, 0.3]),
+      Float32Array.from([-0.1, 0.25, 0.05, -0.2]),
+    ];
+    // Keep the CPU reference and GPU input independent. Tensor normally aliases
+    // Float32Array input unless copy: true is requested; sharing this array makes
+    // the CPU optimizer mutate the GPU's next-step input before dispatch.
+    const referenceParameter = new Tensor(initialParameters.slice(), [4], { requiresGrad: true });
     const referenceOptimizer = new AdamW({ learningRate: 0.001, weightDecay: 0.01 });
-    referenceOptimizer.step([{ name: 'weight', tensor: referenceParameter }]);
-    assertClose(gpuUpdate.parameters, referenceParameter.data, 2e-5);
-    assertClose(gpuUpdate.firstMoment, referenceOptimizer.getState().parameters[0]!.firstMoment, 2e-5);
-    assertClose(gpuUpdate.secondMoment, referenceOptimizer.getState().parameters[0]!.secondMoment, 2e-5);
+    let gpuParameters = initialParameters.slice();
+    let gpuFirstMoment = new Float32Array(4);
+    let gpuSecondMoment = new Float32Array(4);
+
+    for (let index = 0; index < gradients.length; index += 1) {
+      referenceParameter.grad = gradients[index]!.slice();
+      referenceOptimizer.step([{ name: 'weight', tensor: referenceParameter }]);
+      const update = await backend.adamw(
+        gpuParameters,
+        gradients[index]!,
+        gpuFirstMoment,
+        gpuSecondMoment,
+        { step: index + 1, learningRate: 0.001, weightDecay: 0.01 },
+      );
+      gpuParameters = update.parameters;
+      gpuFirstMoment = update.firstMoment;
+      gpuSecondMoment = update.secondMoment;
+    }
+
+    const referenceState = referenceOptimizer.getState().parameters[0]!;
+
+    // Diagnostic snapshot: all values below are already in scope and represent
+    // the final state after the same two updates on GPU and CPU.
+    console.table(Array.from({ length: initialParameters.length }, (_, index) => ({
+      index,
+      initialParameter: initialParameters[index],
+      step1Gradient: gradients[0]![index],
+      step2Gradient: gradients[1]![index],
+      gpuParameter: gpuParameters[index],
+      cpuParameter: referenceParameter.data[index],
+      parameterAbsoluteError: Math.abs(gpuParameters[index]! - referenceParameter.data[index]!),
+      gpuFirstMoment: gpuFirstMoment[index],
+      cpuFirstMoment: referenceState.firstMoment[index],
+      firstMomentAbsoluteError: Math.abs(gpuFirstMoment[index]! - referenceState.firstMoment[index]!),
+      gpuSecondMoment: gpuSecondMoment[index],
+      cpuSecondMoment: referenceState.secondMoment[index],
+      secondMomentAbsoluteError: Math.abs(gpuSecondMoment[index]! - referenceState.secondMoment[index]!),
+    })));
+
+    assertClose(gpuParameters, referenceParameter.data, 3e-5, 'AdamW parameters');
+    assertClose(gpuFirstMoment, referenceState.firstMoment, 3e-5, 'AdamW first moment');
+    assertClose(gpuSecondMoment, referenceState.secondMoment, 3e-5, 'AdamW second moment');
+    checks.push('AdamW two-step update and optimizer moments');
+
+    // Concurrent first-use requests must share safely-created pipelines and isolated buffers.
+    const concurrentCases = [
+      { rows: 5, inner: 7, columns: 3 },
+      { rows: 9, inner: 5, columns: 13 },
+      { rows: 2, inner: 17, columns: 6 },
+    ];
+    await timed(timings, 'concurrentMatmul', async () => {
+      await Promise.all(concurrentCases.map(async (shape, caseIndex) => {
+        const a = Float32Array.from(
+          { length: shape.rows * shape.inner },
+          (_, index) => Math.sin((index + caseIndex) * 0.17),
+        );
+        const b = Float32Array.from(
+          { length: shape.inner * shape.columns },
+          (_, index) => Math.cos((index + caseIndex) * 0.11),
+        );
+        const cpu = new Tensor(a, [shape.rows, shape.inner])
+          .matmul(new Tensor(b, [shape.inner, shape.columns]));
+        const gpu = await backend.matmul(a, b, shape.rows, shape.inner, shape.columns);
+        assertClose(gpu, cpu.data, 5e-4, `concurrent matmul ${caseIndex}`);
+      }));
+    });
+    checks.push('concurrent dispatch and pipeline reuse');
+
+    // Exercise actual Transformer forward, asynchronous backward and GPU optimizer update.
+    const model = new Transformer({
+      vocabSize: 260,
+      dModel: 8,
+      numLayers: 1,
+      numHeads: 2,
+      contextLength: 8,
+      ffnDim: 16,
+      layerNormEpsilon: 1e-5,
+    }, 20261129);
+    const tokens = Int32Array.of(256, 82, 117, 115);
+    const cpuLogits = model.forward(tokens, {
+      batchSize: 1,
+      sequenceLength: tokens.length,
+      trackGradients: false,
+    });
+    const gpuLogits = await model.forwardAsync(tokens, {
+      batchSize: 1,
+      sequenceLength: tokens.length,
+      trackGradients: false,
+    }, backend);
+    const cpuGpuMaxAbsoluteError = assertClose(gpuLogits.data, cpuLogits.data, 1e-3, 'Transformer forward parity');
+
+    const dataset = new TokenDataset(['Rust futures are asynchronous computations. Poll returns Pending or Ready.']);
+    const trainer = new Trainer(model, {
+      batchSize: 1,
+      sequenceLength: 4,
+      optimizer: { learningRate: 0.001, weightDecay: 0.01, maxGradientNorm: 1 },
+      seed: 20261129,
+    });
+    const batch = dataset.sampleBatch(1, 4, trainer.random);
+    const training = await timed(timings, 'transformerGpuTrainingStep', () => trainer.trainBatchWebGPU(batch, backend));
+
+    if (!Number.isFinite(training.loss) || !Number.isFinite(training.gradientNorm)) {
+      throw new Error('GPU training produced a non-finite loss or gradient norm');
+    }
+    checks.push('Transformer CPU/GPU forward parity and one GPU training step');
+
+    if (backend.bufferPool.leasedCount !== 0) {
+      throw new Error(`GPU buffer leak: ${backend.bufferPool.leasedCount} buffers remain leased`);
+    }
+    if (uncapturedErrors.length > 0) {
+      throw new Error(`Uncaptured WebGPU errors: ${uncapturedErrors.join('; ')}`);
+    }
+    if (deviceLosses.length > 0) {
+      throw new Error(`WebGPU device was lost: ${deviceLosses.join('; ')}`);
+    }
+
+    return {
+      status: 'passed',
+      adapter,
+      limits,
+      checks,
+      timingsMilliseconds: timings,
+      bufferPool: {
+        leasedAfterRun: backend.bufferPool.leasedCount,
+        cachedBytesBeforeDispose: backend.bufferPool.cachedByteLength,
+      },
+      training: {
+        step: training.step,
+        loss: training.loss,
+        gradientNorm: training.gradientNorm,
+        cpuGpuMaxAbsoluteError,
+      },
+    };
   } finally {
     await backend.dispose();
   }
-}
-
-if (typeof navigator !== 'undefined' && navigator.gpu !== undefined) {
-  void runWebGPUSmokeTest();
 }

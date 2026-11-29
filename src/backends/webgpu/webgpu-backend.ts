@@ -50,7 +50,8 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
   readonly adapter: GPUAdapter;
   readonly device: GPUDevice;
   readonly bufferPool: GpuBufferPool;
-  private readonly pipelines = new Map<string, GPUComputePipeline>();
+  private readonly pipelines = new Map<string, Promise<GPUComputePipeline>>();
+  private pipelineCreationQueue: Promise<void> = Promise.resolve();
   private lost = false;
   private disposed = false;
   private disposePromise: Promise<void> | undefined;
@@ -125,6 +126,7 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     assertFiniteArray(left, 'matmul left input');
     assertFiniteArray(right, 'matmul right input');
     const pipeline = await this.pipeline('matmul', MATMUL_SHADER);
+    this.assertUsable();
 
     return this.withBuffers(async (track) => {
       const leftBuffer = track(this.upload(left, 'matmul-left'));
@@ -167,6 +169,7 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     assertFiniteArray(input, 'softmax input');
 
     const pipeline = await this.pipeline('softmax', SOFTMAX_SHADER);
+    this.assertUsable();
 
     return this.withBuffers(async (track) => {
       const inputBuffer = track(this.upload(input, 'softmax-input'));
@@ -201,6 +204,7 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     assertFiniteArray(input, 'GELU input');
 
     const pipeline = await this.pipeline('gelu', GELU_SHADER);
+    this.assertUsable();
 
     return this.withBuffers(async (track) => {
       const inputBuffer = track(this.upload(input, 'gelu-input'));
@@ -250,6 +254,7 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     }
 
     const pipeline = await this.pipeline('layerNorm', LAYER_NORM_SHADER);
+    this.assertUsable();
 
     return this.withBuffers(async (track) => {
       const inputBuffer = track(this.upload(input, 'layer-norm-input'));
@@ -331,6 +336,7 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     }
 
     const pipeline = await this.pipeline('adamw', ADAMW_SHADER);
+    this.assertUsable();
 
     return this.withBuffers(async (track) => {
       const parameterBuffer = track(this.upload(parameters, 'adamw-parameters', GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC));
@@ -399,7 +405,7 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     return this.disposePromise;
   }
 
-  private async pipeline(name: string, code: string): Promise<GPUComputePipeline> {
+  private pipeline(name: string, code: string): Promise<GPUComputePipeline> {
     const cached = this.pipelines.get(name);
 
     if (cached !== undefined) {
@@ -407,12 +413,12 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     }
 
     if (this.disposed) {
-      throw new Error('WebGPU backend has been disposed');
+      return Promise.reject(new Error('WebGPU backend has been disposed'));
     }
 
     this.activePipelineCreations += 1;
-
-    try {
+    const creation = this.pipelineCreationQueue.then(async () => {
+      this.assertUsable();
       await this.device.pushErrorScope('validation');
       let pipeline: GPUComputePipeline | undefined;
       let creationError: unknown;
@@ -442,9 +448,12 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
         throw new Error(`Failed to create ${name} pipeline: no pipeline was returned`);
       }
 
-      this.pipelines.set(name, pipeline);
+      this.assertUsable();
       return pipeline;
-    } finally {
+    });
+
+    this.pipelineCreationQueue = creation.then(() => undefined, () => undefined);
+    const tracked = creation.finally(() => {
       this.activePipelineCreations -= 1;
 
       if (this.activePipelineCreations === 0) {
@@ -452,7 +461,14 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
           resolve();
         }
       }
-    }
+    });
+    this.pipelines.set(name, tracked);
+    void tracked.catch(() => {
+      if (this.pipelines.get(name) === tracked) {
+        this.pipelines.delete(name);
+      }
+    });
+    return tracked;
   }
 
   private upload(

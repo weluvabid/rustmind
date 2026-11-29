@@ -70,7 +70,7 @@ pnpm build
 python3 -m http.server 8000
 ```
 
-Open `http://localhost:8000/examples/webgpu-smoke.html`. The page compares WebGPU kernel results with the CPU tensor implementation and releases the device when the test completes.
+Open `http://localhost:8000/examples/webgpu-smoke.html`. The validation runs every WGSL kernel against the CPU reference, exercises concurrent pipeline creation and dispatch, checks a complete Transformer training step, reports adapter limits and timings, and verifies that all pooled buffers have been released before the device is destroyed.
 
 ## Project layout
 
