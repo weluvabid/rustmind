@@ -61,6 +61,8 @@ function toBytes(values: ArrayBufferView): ArrayBuffer {
 }
 
 export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
+  /** Transformer parameters, gradients and canonical AdamW state remain host-resident. */
+  readonly optimizerStateLocation = 'host' as const;
   readonly adapter: GPUAdapter;
   readonly device: GPUDevice;
   readonly bufferPool: GpuBufferPool;

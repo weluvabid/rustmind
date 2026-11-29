@@ -114,6 +114,73 @@ test('WebGPU AdamW parameter-only path does not commit moments or parameters on 
   assert.deepEqual(optimizer.getState(), before);
 });
 
+
+test('WebGPU training keeps AdamW host-resident when model parameters and gradients are host arrays', async () => {
+  const config = {
+    learningRate: 0.002,
+    beta1: 0.85,
+    beta2: 0.97,
+    epsilon: 1e-7,
+    weightDecay: 0.03,
+    maxGradientNorm: 0.75,
+  };
+  const actualParameter = new Tensor([0.8, -1.2, 0.4], [3], { requiresGrad: true });
+  const referenceParameter = new Tensor([0.8, -1.2, 0.4], [3], { requiresGrad: true });
+  const actual = new AdamW(config);
+  const reference = new AdamW(config);
+  let backendCalls = 0;
+  const backend = {
+    optimizerStateLocation: 'host' as const,
+    async adamw() {
+      backendCalls += 1;
+      throw new Error('host-resident optimizer must not dispatch the GPU AdamW kernel');
+    },
+    async adamwApply() {
+      backendCalls += 1;
+      throw new Error('host-resident optimizer must not upload moments or parameters');
+    },
+  };
+
+  for (const gradient of [
+    Float32Array.of(0.4, -0.2, 0.1),
+    Float32Array.of(-0.1, 0.3, 0.25),
+    Float32Array.of(0.2, 0.05, -0.4),
+  ]) {
+    actualParameter.grad = gradient.slice();
+    referenceParameter.grad = gradient.slice();
+    const actualResult = await actual.stepWebGPU(
+      [{ name: 'weight', tensor: actualParameter }], backend,
+    );
+    const referenceResult = reference.step([{ name: 'weight', tensor: referenceParameter }]);
+
+    assert.deepEqual(actualResult, referenceResult);
+    assert.deepEqual(actualParameter.data, referenceParameter.data);
+    assert.deepEqual(actual.getState(), reference.getState());
+  }
+
+  assert.equal(backendCalls, 0);
+});
+
+test('host-resident WebGPU AdamW preserves atomic failure behavior', async () => {
+  const parameter = new Tensor([1, -2], [2], { requiresGrad: true });
+  parameter.grad = Float32Array.of(0.2, Number.NaN);
+  const optimizer = new AdamW({ learningRate: 0.001 });
+  const beforeParameters = parameter.data.slice();
+  const beforeState = optimizer.getState();
+  const backend = {
+    optimizerStateLocation: 'host' as const,
+    async adamw() { throw new Error('unexpected backend call'); },
+    async adamwApply() { throw new Error('unexpected backend call'); },
+  };
+
+  await assert.rejects(
+    optimizer.stepWebGPU([{ name: 'weight', tensor: parameter }], backend),
+    /non-finite gradient/i,
+  );
+  assert.deepEqual(parameter.data, beforeParameters);
+  assert.deepEqual(optimizer.getState(), beforeState);
+});
+
 test('AdamW matches an independent two-step reference calculation', () => {
   const initial = [1.25, -0.75];
   const gradients = [

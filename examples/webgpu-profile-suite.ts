@@ -132,6 +132,9 @@ class EventCollector {
 }
 
 class ProfiledBackend implements AsyncMathBackend, AdamWBackend {
+  get optimizerStateLocation(): 'host' | 'device' {
+    return this.inner.optimizerStateLocation;
+  }
   private readonly operations = new Map<string, { calls: number; inputBytes: number; outputBytes: number; durations: number[]; shapes: Map<string, number> }>();
   constructor(private readonly inner: WebGPUBackend) {}
   reset(): void { this.operations.clear(); }
@@ -507,7 +510,7 @@ async function profileTraining(
   const parameterBytes = gpuModel.parameters.reduce((sum, parameter) => sum + parameter.tensor.data.byteLength, 0);
   const attentionScoreBytesPerLayer = batchSize * config.numHeads * sequenceLength * sequenceLength * Float32Array.BYTES_PER_ELEMENT;
   const cpu = { forward: summarize(cpuForward), backward: summarize(cpuBackward), optimizerUpdate: summarize(cpuUpdate), totalStep: summarize(cpuTotal), tokensPerSecond: batchSize * sequenceLength / (summarize(cpuTotal).medianMilliseconds / 1000), meanLoss: cpuLosses.reduce((sum, value) => sum + value, 0) / cpuLosses.length, meanGradientNorm: cpuGradientNorms.reduce((sum, value) => sum + value, 0) / cpuGradientNorms.length };
-  const gpu = { forward: summarize(gpuForward), backward: summarize(gpuBackward), optimizerUpdate: summarize(gpuUpdate), totalStep: summarize(gpuTotal), tokensPerSecond: batchSize * sequenceLength / (summarize(gpuTotal).medianMilliseconds / 1000), meanLoss: gpuLosses.reduce((sum, value) => sum + value, 0) / gpuLosses.length, meanGradientNorm: gpuGradientNorms.reduce((sum, value) => sum + value, 0) / gpuGradientNorms.length, backendOperations: profiled.report(), backendEvents: collector.report() };
+  const gpu = { forward: summarize(gpuForward), backward: summarize(gpuBackward), optimizerUpdate: summarize(gpuUpdate), optimizerUpdateLocation: profiled.optimizerStateLocation ?? 'backend', totalStep: summarize(gpuTotal), tokensPerSecond: batchSize * sequenceLength / (summarize(gpuTotal).medianMilliseconds / 1000), meanLoss: gpuLosses.reduce((sum, value) => sum + value, 0) / gpuLosses.length, meanGradientNorm: gpuGradientNorms.reduce((sum, value) => sum + value, 0) / gpuGradientNorms.length, backendOperations: profiled.report(), backendEvents: collector.report() };
   return { id, model: modelMetadata(config, gpuModel), batchSize, sequenceLength, firstGpuStep: { milliseconds: firstGpuStepMilliseconds, pipelineAndAllocationEvents: firstGpuStepEvents }, cpu, gpu, memory: { kvCacheBytes: 0, parameterBytes, gradientBytes: parameterBytes, optimizerStateBytes: parameterBytes * 2, inputTokenBytes: batch.inputs.byteLength + batch.targets.byteLength, attentionScoreBytesPerLayer, estimatedAttentionScoreBytesAllLayers: attentionScoreBytesPerLayer * config.numLayers, activationMemory: 'not directly observable from the current Tensor API; attention-score estimate is reported separately' } };
 }
 

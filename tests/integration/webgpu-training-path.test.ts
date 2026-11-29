@@ -9,6 +9,7 @@ import { Generator } from '../../src/inference/generator.js';
 import type { AdamWBackend } from '../../src/optim/adamw.js';
 
 class CpuAsyncBackend implements AsyncMathBackend, AdamWBackend {
+  readonly optimizerStateLocation = 'host' as const;
   async matmul(left: Float32Array, right: Float32Array, rows: number, inner: number, columns: number) {
     return new Tensor(left, [rows, inner]).matmul(new Tensor(right, [inner, columns])).data;
   }

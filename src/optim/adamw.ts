@@ -16,6 +16,8 @@ export interface AdamWParameterState {
 }
 
 export interface AdamWBackend {
+  /** Location of the canonical parameter and optimizer state consumed by this backend. */
+  readonly optimizerStateLocation?: 'host' | 'device';
   adamw(
     parameters: Float32Array,
     gradients: Float32Array,
@@ -217,6 +219,15 @@ export class AdamW {
     parameters: readonly NamedParameter[],
     backend: AdamWBackend,
   ): Promise<{ gradientNorm: number; clipScale: number }> {
+    // The current Transformer/autograd path keeps parameters and gradients in CPU
+    // Float32Arrays. Sending an already-computed AdamW update to WebGPU only to
+    // read the parameters back adds transfers and synchronization without moving
+    // canonical state to the device. Keep the update host-resident until the
+    // training graph itself has persistent device-resident parameters/gradients.
+    if (backend.optimizerStateLocation === 'host') {
+      return this.step(parameters);
+    }
+
     if (parameters.length === 0) {
       throw new RangeError('AdamW requires at least one parameter');
     }
