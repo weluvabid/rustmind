@@ -1,11 +1,44 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Transformer } from '../../src/nn/transformer.js';
-import { crossEntropy } from '../../src/tensor/tensor.js';
+import { Tensor, crossEntropy, type AsyncMathBackend } from '../../src/tensor/tensor.js';
 import { TokenDataset } from '../../src/dataset/token-dataset.js';
 import { Trainer } from '../../src/training/trainer.js';
 import { Generator } from '../../src/inference/generator.js';
 import { encodeCheckpoint, decodeCheckpoint, restoreCheckpoint } from '../../src/persistence/checkpoint.js';
+
+
+const cpuAsyncBackend: AsyncMathBackend = {
+  async matmul(left, right, rows, inner, columns) {
+    return new Tensor(left, [rows, inner])
+      .matmul(new Tensor(right, [inner, columns])).data;
+  },
+  async batchedMatmul(left, right, batchCount, rows, inner, columns) {
+    const output = new Float32Array(batchCount * rows * columns);
+    const leftSize = rows * inner;
+    const rightSize = inner * columns;
+    const outputSize = rows * columns;
+    for (let batch = 0; batch < batchCount; batch += 1) {
+      const result = new Tensor(left.subarray(batch * leftSize, (batch + 1) * leftSize), [rows, inner])
+        .matmul(new Tensor(right.subarray(batch * rightSize, (batch + 1) * rightSize), [inner, columns]));
+      output.set(result.data, batch * outputSize);
+    }
+    return output;
+  },
+  async softmax(input, rows, width) {
+    return new Tensor(input, [rows, width]).softmax().data;
+  },
+  async gelu(input) {
+    return new Tensor(input, [input.length]).gelu().data;
+  },
+  async layerNorm(input, gamma, beta, rows, width, epsilon) {
+    return new Tensor(input, [rows, width]).layerNorm(
+      new Tensor(gamma, [width]),
+      new Tensor(beta, [width]),
+      epsilon,
+    ).data;
+  },
+};
 
 const tinyConfig = {
   vocabSize: 260,
@@ -290,6 +323,64 @@ test('incremental KV cache logits match full-context reference at every position
 
   assert.throws(() => model.forwardTokenWithCache(97, cache), /Invalid or full Transformer KV cache/);
   assert.equal(cache.length, tokens.length);
+});
+
+test('batched async KV prefill matches full-context logits and seeds incremental decoding', async () => {
+  const model = new Transformer({ ...tinyConfig, contextLength: 8 }, 20261129);
+  const prompt = Int32Array.of(256, 82, 117, 115, 116, 32);
+  const cache = model.createKVCache();
+  const prefetched = await model.prefillKVCacheAsync(prompt, cache, cpuAsyncBackend);
+  const reference = model.forward(prompt, {
+    batchSize: 1,
+    sequenceLength: prompt.length,
+    trackGradients: false,
+  });
+  const vocabularySize = tinyConfig.vocabSize;
+  const finalOffset = (prompt.length - 1) * vocabularySize;
+
+  assert.deepEqual(prefetched.shape, [1, 1, vocabularySize]);
+  assert.equal(cache.length, prompt.length);
+  for (let index = 0; index < vocabularySize; index += 1) {
+    assert.ok(Math.abs(
+      prefetched.data[index]! - reference.data[finalOffset + index]!,
+    ) <= 2e-5);
+  }
+
+  const nextToken = 97;
+  const incremental = await model.forwardTokenWithCacheAsync(nextToken, cache, cpuAsyncBackend);
+  const extended = Int32Array.from([...prompt, nextToken]);
+  const full = await model.forwardAsync(extended, {
+    batchSize: 1,
+    sequenceLength: extended.length,
+    trackGradients: false,
+  }, cpuAsyncBackend);
+  const offset = (extended.length - 1) * vocabularySize;
+
+  assert.equal(cache.length, extended.length);
+  for (let index = 0; index < vocabularySize; index += 1) {
+    assert.ok(Math.abs(
+      incremental.data[index]! - full.data[offset + index]!,
+    ) <= 2e-5);
+  }
+
+  await assert.rejects(
+    model.prefillKVCacheAsync(prompt, cache, cpuAsyncBackend),
+    /requires an empty cache/,
+  );
+
+  const failedCache = model.createKVCache();
+  const failingBackend: AsyncMathBackend = {
+    ...cpuAsyncBackend,
+    async matmul() {
+      throw new Error('injected backend failure');
+    },
+  };
+  await assert.rejects(
+    model.prefillKVCacheAsync(prompt, failedCache, failingBackend),
+    /injected backend failure/,
+  );
+  assert.equal(failedCache.length, 0);
+  assert.ok(failedCache.layers.every((layer) => layer.key.length === 0 && layer.value.length === 0));
 });
 
 test('cached generation matches reference generation across context-window rollover', () => {

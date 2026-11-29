@@ -285,7 +285,7 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       dModel: 8,
       numLayers: 1,
       numHeads: 2,
-      contextLength: 8,
+      contextLength: 16,
       ffnDim: 16,
       layerNormEpsilon: 1e-5,
     }, 20261129);
@@ -317,9 +317,8 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     }
     checks.push('Transformer CPU/GPU forward parity and one GPU training step');
 
-    // Exercise incremental GPU inference, including cache rebuild when the
-    // sliding context window advances. The uncached WebGPU generator is the
-    // reference implementation for token-for-token parity.
+    // Measure steady-state incremental inference before the context window
+    // fills. The uncached WebGPU generator is the token-for-token reference.
     const generator = new Generator(model);
     const generationOptions = {
       maxNewTokens: 4,
@@ -342,7 +341,19 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       || referenceGeneration.tokenIds.some((token, index) => token !== cachedGeneration.tokenIds[index])) {
       throw new Error('Cached WebGPU generation diverged from the uncached reference');
     }
-    checks.push('incremental WebGPU KV-cache generation parity across context rollover');
+    checks.push('incremental WebGPU KV-cache generation parity without context rollover');
+
+    // Keep rollover correctness separate from the steady-state performance
+    // measurement: learned absolute positions require cache reconstruction
+    // when the sliding window advances.
+    const rolloverOptions = { ...generationOptions, maxNewTokens: 8 };
+    const rolloverReference = await generator.generateWebGPU('Rust async', rolloverOptions, backend);
+    const rolloverCached = await generator.generateWebGPUCached('Rust async', rolloverOptions, backend);
+    if (rolloverReference.tokenIds.length !== rolloverCached.tokenIds.length
+      || rolloverReference.tokenIds.some((token, index) => token !== rolloverCached.tokenIds[index])) {
+      throw new Error('Cached WebGPU generation diverged after context-window rollover');
+    }
+    checks.push('incremental WebGPU KV-cache parity across context rollover');
 
     if (backend.bufferPool.leasedCount !== 0) {
       throw new Error(`GPU buffer leak: ${backend.bufferPool.leasedCount} buffers remain leased`);

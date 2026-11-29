@@ -392,6 +392,102 @@ export class Transformer {
     return cache;
   }
 
+  /**
+   * Prefills an empty KV cache with a complete prompt in one sequence pass.
+   * Cache state is committed only after every asynchronous backend operation succeeds.
+   */
+  async prefillKVCacheAsync(
+    tokenIds: Int32Array,
+    cache: TransformerKVCache,
+    backend: AsyncMathBackend,
+  ): Promise<Tensor> {
+    const { vocabSize, dModel, numHeads, contextLength, layerNormEpsilon } = this.config;
+    const sequenceLength = tokenIds.length;
+
+    if (!this.kvCaches.has(cache)) {
+      throw new Error('KV cache was not created by this Transformer');
+    }
+    if (this.activeKVCacheUpdates.has(cache)) {
+      throw new Error('Concurrent updates to the same Transformer KV cache are not supported');
+    }
+    validateKVCache(cache, this.blocks.length, numHeads, dModel / numHeads, contextLength);
+    if (cache.length !== 0) {
+      throw new Error('KV cache prefill requires an empty cache');
+    }
+    if (!Number.isSafeInteger(sequenceLength) || sequenceLength <= 0 || sequenceLength > contextLength) {
+      throw new RangeError(`Prompt length must be in [1, ${contextLength}]`);
+    }
+    for (const token of tokenIds) {
+      if (!Number.isInteger(token) || token < 0 || token >= vocabSize) {
+        throw new RangeError(`Token ID ${token} is outside vocabulary range [0, ${vocabSize})`);
+      }
+    }
+
+    this.activeKVCacheUpdates.add(cache);
+    try {
+      const embeddedTokens = Tensor.embedding(this.tokenEmbedding, tokenIds, [1, sequenceLength]).detach();
+      const positions = Int32Array.from({ length: sequenceLength }, (_, index) => index);
+      const embeddedPositions = Tensor.embedding(this.positionEmbedding, positions, [1, sequenceLength]).detach();
+      let hidden = embeddedTokens.add(embeddedPositions);
+      const headDimension = dModel / numHeads;
+      const mask = this.getCausalMask(sequenceLength);
+      const staged: { key: Float32Array; value: Float32Array }[] = [];
+
+      for (const block of this.blocks) {
+        const normalized = await hidden.layerNormAsync(
+          block.attentionNorm.gamma, block.attentionNorm.beta, backend, layerNormEpsilon, false,
+        );
+        const qkv = await linearAsync(normalized, block.qkv, backend, false);
+        const query = qkv.sliceLastDim(0, dModel)
+          .reshape([1, sequenceLength, numHeads, headDimension])
+          .permute([0, 2, 1, 3]);
+        const key = qkv.sliceLastDim(dModel, dModel * 2)
+          .reshape([1, sequenceLength, numHeads, headDimension])
+          .permute([0, 2, 3, 1]);
+        const value = qkv.sliceLastDim(dModel * 2, dModel * 3)
+          .reshape([1, sequenceLength, numHeads, headDimension])
+          .permute([0, 2, 1, 3]);
+        const scores = (await query.matmulAsync(key, backend, false))
+          .mul(1 / Math.sqrt(headDimension))
+          .add(mask);
+        const weights = await scores.softmaxAsync(backend, false);
+        const attended = (await weights.matmulAsync(value, backend, false))
+          .permute([0, 2, 1, 3])
+          .reshape([1, sequenceLength, dModel]);
+        hidden = hidden.add(await linearAsync(attended, block.attentionOutput, backend, false));
+
+        const feedForwardInput = await hidden.layerNormAsync(
+          block.feedForwardNorm.gamma, block.feedForwardNorm.beta, backend, layerNormEpsilon, false,
+        );
+        const feedForward = await (await linearAsync(feedForwardInput, block.feedForwardIn, backend, false))
+          .geluAsync(backend, false);
+        hidden = hidden.add(await linearAsync(feedForward, block.feedForwardOut, backend, false));
+        staged.push({ key: key.data.slice(), value: value.data.slice() });
+      }
+
+      const normalizedOutput = await hidden.layerNormAsync(
+        this.finalNorm.gamma, this.finalNorm.beta, backend, layerNormEpsilon, false,
+      );
+      const sequenceLogits = await normalizedOutput.matmulAsync(
+        this.tokenEmbedding.transpose(), backend, false,
+      );
+      const finalLogitOffset = (sequenceLength - 1) * vocabSize;
+      const logits = new Tensor(
+        sequenceLogits.data.slice(finalLogitOffset, finalLogitOffset + vocabSize),
+        [1, 1, vocabSize],
+      );
+
+      for (let index = 0; index < staged.length; index += 1) {
+        cache.layers[index]!.key = staged[index]!.key;
+        cache.layers[index]!.value = staged[index]!.value;
+      }
+      cache.length = sequenceLength;
+      return logits;
+    } finally {
+      this.activeKVCacheUpdates.delete(cache);
+    }
+  }
+
   /** Runs one CPU inference token and atomically appends its per-layer K/V state. */
   forwardTokenWithCache(tokenId: number, cache: TransformerKVCache): Tensor {
     if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= this.config.vocabSize) {

@@ -131,10 +131,9 @@ export class Generator {
     const cache = this.model.createKVCache();
 
     if (options.maxNewTokens > 0) {
-      let logits: Float32Array | undefined;
-      for (const token of context) {
-        logits = (await this.model.forwardTokenWithCacheAsync(token, cache, backend)).data;
-      }
+      let logits = (await this.model.prefillKVCacheAsync(
+        Int32Array.from(context), cache, backend,
+      )).data;
 
       const random = new Random(options.seed ?? 0x47454e45);
       for (let step = 0; step < options.maxNewTokens; step += 1) {
@@ -154,9 +153,9 @@ export class Generator {
           if (context.length > this.model.config.contextLength) {
             context.shift();
             const rebuilt = this.model.createKVCache();
-            for (const token of context) {
-              logits = (await this.model.forwardTokenWithCacheAsync(token, rebuilt, backend)).data;
-            }
+            logits = (await this.model.prefillKVCacheAsync(
+              Int32Array.from(context), rebuilt, backend,
+            )).data;
             cache.length = rebuilt.length;
             for (let layer = 0; layer < cache.layers.length; layer += 1) {
               cache.layers[layer]!.key = rebuilt.layers[layer]!.key;
