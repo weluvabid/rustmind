@@ -32,3 +32,8 @@ export type { WebGPUBackendOptions, GpuAdamWOptions } from './backends/webgpu/we
 
 export { evaluateConceptCoverage } from './evaluation/concept-coverage.js';
 export type { ConceptCoverageResult } from './evaluation/concept-coverage.js';
+
+export { auditCorpusSplits } from './evaluation/corpus-audit.js';
+export type { CorpusAuditReport, CorpusSplitOverlap, CorpusSplitSummary } from './evaluation/corpus-audit.js';
+export { evaluateQuestionSet } from './evaluation/question-set.js';
+export type { EvaluatedQuestion, GeneratedAnswer, QuestionSetEvaluation } from './evaluation/question-set.js';

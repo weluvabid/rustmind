@@ -14,9 +14,10 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "pnpm build && node ./scripts/test.mjs",
     "benchmark": "tsx benchmarks/run.ts",
-    "check": "pnpm typecheck && pnpm test",
+    "check": "pnpm typecheck && pnpm test && pnpm corpus:audit",
     "prepare": "sh ./scripts/install-hooks.sh",
-    "precommit": "pnpm check"
+    "precommit": "pnpm check",
+    "corpus:audit": "tsx scripts/audit-corpus.ts"
   },
   "dependencies": {
     "@webgpu/types": "0.1.64"

@@ -27,7 +27,7 @@ The model starts with seeded random parameters and learns through next-token pre
 ## Implemented components
 
 - **Tokenizer:** UTF-8 byte encoding with BOS, EOS, PAD and UNK token IDs.
-- **Corpus:** JSONL parsing, schema validation, source provenance and separate training, validation and test splits.
+- **Corpus:** JSONL parsing, schema validation, source provenance, source-disjoint training/validation/test splits and an automated leakage audit.
 - **Tensor engine:** Contiguous Float32 storage, broadcasting, matrix multiplication, batched matrix multiplication, reshape, permutation, embedding lookup and reductions.
 - **Autograd:** Dynamic computation graph, reverse-mode differentiation and gradient accumulation.
 - **Transformer:** Token and position embeddings, causal multi-head attention, feed-forward blocks, GELU, residual connections and tied embeddings.
@@ -35,7 +35,7 @@ The model starts with seeded random parameters and learns through next-token pre
 - **WebGPU:** Tiled and batched matrix multiplication, softmax, GELU, LayerNorm and AdamW WGSL kernels.
 - **Inference:** CPU and asynchronous WebGPU autoregressive generation with temperature and top-k sampling.
 - **Persistence:** Versioned binary checkpoints and IndexedDB storage.
-- **Evaluation:** Validation loss/perplexity and expected-concept coverage for held-out questions.
+- **Evaluation:** Validation loss/perplexity and normalized phrase coverage for held-out questions, with phrase-boundary matching and macro/micro aggregation.
 
 The WebGPU training path uses GPU matrix multiplication in forward and backward passes, selected forward kernels and packed AdamW updates. Embedding lookup, residual and elementwise graph operations, selected vector-Jacobian products, and cross-entropy execute on the CPU. GPU primitives currently use explicit input uploads and result readback.
 
@@ -50,8 +50,15 @@ The WebGPU training path uses GPU matrix multiplication in forward and backward 
 ```bash
 pnpm install
 pnpm check
-pnpm build
 ```
+
+## Audit the corpus
+
+```bash
+pnpm corpus:audit
+```
+
+The audit checks globally unique record IDs, source separation across all three splits and duplicate normalized documents between training and validation. A failing audit exits with a non-zero status and is included in `pnpm check`.
 
 ## Run the CPU benchmark
 
@@ -84,6 +91,7 @@ src/
   optim/         AdamW
   training/      Training loop and learning-rate schedule
   inference/     Autoregressive generation and sampling
+  evaluation/    Corpus split audit and generation metrics
   tokenizer/     Byte-level tokenizer
   dataset/       Dataset batching and JSONL corpus validation
   persistence/   Binary checkpoints and IndexedDB store

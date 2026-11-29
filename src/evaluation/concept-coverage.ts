@@ -24,9 +24,14 @@ export function evaluateConceptCoverage(
     throw new RangeError('expectedConcepts must not be empty');
   }
 
-  const normalizedOutput = normalizeConcept(generatedText);
+  const normalizedOutput = ` ${normalizeConcept(generatedText)} `;
+  if (normalizedOutput.trim().length === 0) {
+    throw new RangeError('generatedText must contain letters or numbers');
+  }
+
   const matched: string[] = [];
   const missing: string[] = [];
+  const seenConcepts = new Set<string>();
 
   for (const concept of expectedConcepts) {
     if (concept.trim().length === 0) {
@@ -38,8 +43,12 @@ export function evaluateConceptCoverage(
     if (normalized.length === 0) {
       throw new RangeError('expected concepts must contain letters or numbers');
     }
+    if (seenConcepts.has(normalized)) {
+      throw new RangeError(`expected concepts must be unique after normalization: '${concept}'`);
+    }
+    seenConcepts.add(normalized);
 
-    if (normalizedOutput.includes(normalized)) {
+    if (normalizedOutput.includes(` ${normalized} `)) {
       matched.push(concept);
     } else {
       missing.push(concept);
