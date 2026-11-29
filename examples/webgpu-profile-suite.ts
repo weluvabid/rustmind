@@ -173,6 +173,11 @@ async function sample<T>(operation: () => Promise<T>, warmups = WARMUPS, samples
   return { distribution: summarize(durations), last };
 }
 function makePrompt(tokenCount: number): string { return 'r'.repeat(Math.max(0, tokenCount - 1)); }
+function topLogits(values: Float32Array, count = 5) {
+  const indices = Array.from({ length: values.length }, (_, index) => index);
+  indices.sort((left, right) => values[right]! - values[left]!);
+  return indices.slice(0, count).map((token) => ({ token, logit: values[token]! }));
+}
 function sameTokens(left: Int32Array, right: Int32Array): boolean {
   if (left.length !== right.length) return false;
   for (let index = 0; index < left.length; index += 1) if (left[index] !== right[index]) return false;
@@ -196,6 +201,7 @@ async function profileLatencyByPosition(
     const random = new Random(SEED);
     const generated: number[] = [];
     const durations: number[] = [];
+    const decisions: { token: number; top: ReturnType<typeof topLogits> }[] = [];
     for (let position = 0; position < generatedTokens; position += 1) {
       const context = [...promptIds, ...generated].slice(-model.config.contextLength);
       const input = Int32Array.from(context);
@@ -203,21 +209,27 @@ async function profileLatencyByPosition(
       const logits = await model.forwardAsync(input, { batchSize: 1, sequenceLength: input.length, trackGradients: false }, referenceBackend);
       durations.push(performance.now() - started);
       const offset = (input.length - 1) * model.config.vocabSize;
-      generated.push(sampleNextToken(logits.data.subarray(offset, offset + model.config.vocabSize), random, { temperature: 0 }));
+      const vector = logits.data.subarray(offset, offset + model.config.vocabSize);
+      const token = sampleNextToken(vector, random, { temperature: 0 });
+      decisions.push({ token, top: topLogits(vector) });
+      generated.push(token);
     }
-    return { generated, durations };
+    return { generated, durations, decisions };
   };
   const runCached = async () => {
     collector.setPhase(`${id}:position-cached`);
     const random = new Random(SEED);
     const generated: number[] = [];
     const durations: number[] = [];
+    const decisions: { token: number; top: ReturnType<typeof topLogits> }[] = [];
     const cache = model.createKVCache();
     let started = performance.now();
     let logits = await model.prefillKVCacheAsync(promptIds, cache, cachedBackend);
     durations.push(performance.now() - started);
     for (let position = 0; position < generatedTokens; position += 1) {
-      const next = sampleNextToken(logits.data.subarray(logits.data.length - model.config.vocabSize), random, { temperature: 0 });
+      const vector = logits.data.subarray(logits.data.length - model.config.vocabSize);
+      const next = sampleNextToken(vector, random, { temperature: 0 });
+      decisions.push({ token: next, top: topLogits(vector) });
       generated.push(next);
       if (position + 1 < generatedTokens) {
         started = performance.now();
@@ -225,14 +237,26 @@ async function profileLatencyByPosition(
         durations.push(performance.now() - started);
       }
     }
-    return { generated, durations };
+    return { generated, durations, decisions };
+  };
+  const mismatch = (reference: Awaited<ReturnType<typeof runReference>>, cached: Awaited<ReturnType<typeof runCached>>, sample: number | string) => {
+    const position = reference.generated.findIndex((token, index) => token !== cached.generated[index]);
+    if (position < 0) return;
+    const ref = reference.decisions[position]!;
+    const got = cached.decisions[position]!;
+    throw new Error(JSON.stringify({
+      kind: 'kv-cache-token-mismatch', profile: id, sample, position,
+      referenceToken: ref.token, cachedToken: got.token,
+      referenceTopLogits: ref.top, cachedTopLogits: got.top,
+      referenceTopMargin: ref.top.length > 1 ? ref.top[0]!.logit - ref.top[1]!.logit : null,
+      cachedTopMargin: got.top.length > 1 ? got.top[0]!.logit - got.top[1]!.logit : null,
+      promptLength: promptIds.length, cacheLengthAtDecision: promptIds.length + position, seed: SEED,
+    }));
   };
   for (let index = 0; index < WARMUPS; index += 1) {
     const reference = await runReference();
     const cached = await runCached();
-    if (reference.generated.some((token, position) => token !== cached.generated[position])) {
-      throw new Error(`Per-position warmup token mismatch in ${id}`);
-    }
+    mismatch(reference, cached, `warmup-${index}`);
   }
   collector.reset(); referenceBackend.reset(); cachedBackend.reset();
   for (let index = 0; index < SAMPLES; index += 1) {
@@ -244,9 +268,7 @@ async function profileLatencyByPosition(
       referenceSamples[position]!.push(reference.durations[position]!);
       cachedSamples[position]!.push(cached.durations[position]!);
     }
-    if (reference.generated.some((token, position) => token !== cached.generated[position])) {
-      throw new Error(`Per-position generated tokens differ in ${id}, sample ${index}`);
-    }
+    mismatch(reference, cached, index);
   }
   return {
     samplesPerPosition: SAMPLES,
@@ -526,7 +548,7 @@ export async function runWebGPUProfileSuite(
     const timestampQuery = backend.adapter.features.has('timestamp-query');
     return {
       schemaVersion: 1,
-      status: failures.length === 0 ? 'passed' : 'partial',
+      status: failures.length === 0 ? 'passed' : 'failed',
       environment: {
         userAgent: navigator.userAgent, platform: navigator.platform,
         hardwareConcurrency: navigator.hardwareConcurrency || null,
@@ -544,7 +566,7 @@ export async function runWebGPUProfileSuite(
       },
       inference, training,
       memory: { poolAcquireCount: pool.acquireCount, poolReuseCount: pool.reuseCount, poolCreatedCount: pool.createdCount, leasedBuffers: pool.leasedCount, leasedBytes: pool.leasedByteLength, peakLeasedBytes: pool.peakLeasedByteLength, cachedBytes: pool.cachedByteLength, note: 'GPU API does not expose total physical device memory usage; values cover RustMind buffer-pool accounting only.' },
-      correctness: { allInferenceProfilesMatched: inference.every((item) => (item as { generatedTokensMatched?: boolean }).generatedTokensMatched === true && (item as { cpu?: { generatedTokensMatched?: boolean } }).cpu?.generatedTokensMatched === true), finiteTrainingMetrics: training.length === 10, noOutstandingGpuBufferLeases: pool.leasedCount === 0 && pool.leasedByteLength === 0 },
+      correctness: { allInferenceProfilesMatched: inference.length === 7 && failures.every((failure) => !['sequence-16', 'sequence-64', 'sequence-128', 'sequence-256', 'model-small', 'model-medium', 'model-large'].includes(failure.profile)) && inference.length === 7 && inference.every((item) => (item as { generatedTokensMatched?: boolean; cpu?: { generatedTokensMatched?: boolean } }).generatedTokensMatched === true && (item as { cpu?: { generatedTokensMatched?: boolean } }).cpu?.generatedTokensMatched === true), attemptedInferenceProfiles: 7, completedInferenceProfiles: inference.length, failedInferenceProfiles: failures.filter((failure) => ['sequence-16', 'sequence-64', 'sequence-128', 'sequence-256', 'model-small', 'model-medium', 'model-large'].includes(failure.profile)).map((failure) => failure.profile), finiteTrainingMetrics: training.length === 10, noOutstandingGpuBufferLeases: pool.leasedCount === 0 && pool.leasedByteLength === 0 },
       failures,
       durationMilliseconds: performance.now() - started,
       limitations: [
