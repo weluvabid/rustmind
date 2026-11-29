@@ -232,12 +232,15 @@ export class Tensor {
   }
 
   private seedBackward(ordered: readonly Tensor[], seed?: Float32Array): void {
+    const initial = seed ?? Float32Array.of(1);
+    assertFinite(initial, 'backward seed');
+
+    // Validate the seed before clearing existing gradients so an invalid
+    // backward request leaves the graph's observable state unchanged.
     for (const tensor of ordered) {
       tensor.grad = undefined;
     }
 
-    const initial = seed ?? Float32Array.of(1);
-    assertFinite(initial, 'backward seed');
     this.grad = initial.slice();
   }
 

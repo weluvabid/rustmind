@@ -12,9 +12,9 @@
     "clean": "node ./scripts/clean.mjs",
     "build": "pnpm clean && tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node ./scripts/test.mjs",
+    "test": "pnpm build && node ./scripts/test.mjs",
     "benchmark": "tsx benchmarks/run.ts",
-    "check": "pnpm typecheck && pnpm build && pnpm test",
+    "check": "pnpm typecheck && pnpm test",
     "prepare": "sh ./scripts/install-hooks.sh",
     "precommit": "pnpm check"
   },

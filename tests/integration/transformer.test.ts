@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Transformer } from '../../src/nn/transformer.js';
+import { crossEntropy } from '../../src/tensor/tensor.js';
 import { TokenDataset } from '../../src/dataset/token-dataset.js';
 import { Trainer } from '../../src/training/trainer.js';
 import { Generator } from '../../src/inference/generator.js';
@@ -121,4 +122,139 @@ test('training loop yields and stops at an abort boundary without retaining all 
   assert.equal(result.completedSteps, 2);
   assert.equal(result.stopped, true);
   assert.equal(result.lastStep?.step, 2);
+});
+
+test('Transformer parameter gradients agree with finite differences across the model', () => {
+  const model = new Transformer(tinyConfig, 123);
+  const tokens = Int32Array.of(256, 97, 98);
+  const targets = Int32Array.of(97, 98, 99);
+  const loss = (trackGradients: boolean): number => {
+    const logits = model.forward(tokens, {
+      batchSize: 1,
+      sequenceLength: tokens.length,
+      trackGradients,
+    });
+    return crossEntropy(logits, targets).data[0]!;
+  };
+
+  const trainingLoss = model.forward(tokens, {
+    batchSize: 1,
+    sequenceLength: tokens.length,
+  });
+  crossEntropy(trainingLoss, targets).backward();
+
+  for (const parameter of model.parameters) {
+    assert.ok(parameter.tensor.grad, `Missing gradient for ${parameter.name}`);
+    assert.ok(
+      [...parameter.tensor.grad].every(Number.isFinite),
+      `Non-finite gradient in ${parameter.name}`,
+    );
+  }
+
+  const checks = [
+    'token_embedding.weight',
+    'position_embedding.weight',
+    'blocks.0.qkv.weight',
+    'blocks.0.attention_output.weight',
+    'blocks.0.ffn_out.weight',
+  ];
+  const epsilon = 1e-3;
+
+  for (const name of checks) {
+    const parameter = model.parameters.find((entry) => entry.name === name);
+    assert.ok(parameter, `Missing parameter ${name}`);
+    // Position zero is close to a LayerNorm-sensitive point for this seed;
+    // use a neighboring coordinate to keep Float32 finite-difference noise low.
+    const index = name === 'position_embedding.weight' ? 1 : 0;
+    const original = parameter.tensor.data[index]!;
+    parameter.tensor.data[index] = original + epsilon;
+    const plus = loss(false);
+    parameter.tensor.data[index] = original - epsilon;
+    const minus = loss(false);
+    parameter.tensor.data[index] = original;
+
+    const numerical = (plus - minus) / (2 * epsilon);
+    const analytical = parameter.tensor.grad![index]!;
+    assert.ok(
+      Math.abs(analytical - numerical) <= 2e-3,
+      `${name}[${index}] gradient mismatch: analytic=${analytical}, numerical=${numerical}`,
+    );
+  }
+});
+
+test('fixed-batch training overfits a tiny sample and lowers measured loss', () => {
+  const model = new Transformer(tinyConfig, 7);
+  const dataset = new TokenDataset([
+    'Rust futures use Future, Poll, Context and Waker.',
+  ]);
+  const trainer = new Trainer(model, {
+    batchSize: 1,
+    sequenceLength: 8,
+    optimizer: { learningRate: 0.01, weightDecay: 0, maxGradientNorm: 1 },
+    seed: 11,
+  });
+  const batch = dataset.sampleBatch(1, 8, trainer.random);
+  const evaluateFixedBatch = (): number => crossEntropy(
+    model.forward(batch.inputs, {
+      batchSize: batch.batchSize,
+      sequenceLength: batch.sequenceLength,
+      trackGradients: false,
+    }),
+    batch.targets,
+  ).data[0]!;
+  const initialLoss = evaluateFixedBatch();
+
+  for (let step = 0; step < 50; step += 1) {
+    const result = trainer.trainBatch(batch);
+    assert.ok(Number.isFinite(result.loss));
+    assert.ok(Number.isFinite(result.gradientNorm));
+  }
+
+  const finalLoss = evaluateFixedBatch();
+  assert.ok(finalLoss < initialLoss * 0.5, `Expected overfit loss ${finalLoss} < ${initialLoss * 0.5}`);
+});
+
+test('checkpoint resume reproduces uninterrupted training exactly', async () => {
+  const documents = [
+    'A Future is polled by an executor.',
+    'Poll::Pending requires a wake notification.',
+    'A Waker notifies the executor that a task may progress.',
+  ];
+  const dataset = new TokenDataset(documents);
+  const optimizer = { learningRate: 0.003, weightDecay: 0, maxGradientNorm: 1 };
+  const uninterruptedModel = new Transformer(tinyConfig, 81);
+  const uninterruptedTrainer = new Trainer(uninterruptedModel, {
+    batchSize: 1,
+    sequenceLength: 6,
+    optimizer,
+    seed: 91,
+  });
+
+  await uninterruptedTrainer.train(dataset, 3);
+  const checkpoint = decodeCheckpoint(encodeCheckpoint(uninterruptedModel, uninterruptedTrainer));
+
+  const resumedModel = new Transformer(tinyConfig, 999);
+  const resumedTrainer = new Trainer(resumedModel, {
+    batchSize: 1,
+    sequenceLength: 6,
+    optimizer,
+    seed: 1234,
+  });
+  restoreCheckpoint(checkpoint, resumedModel, resumedTrainer);
+
+  await Promise.all([
+    uninterruptedTrainer.train(dataset, 5),
+    resumedTrainer.train(dataset, 5),
+  ]);
+
+  assert.equal(resumedTrainer.getState().step, uninterruptedTrainer.getState().step);
+  assert.deepEqual(resumedTrainer.getState(), uninterruptedTrainer.getState());
+
+  for (let parameterIndex = 0; parameterIndex < uninterruptedModel.parameters.length; parameterIndex += 1) {
+    assert.deepEqual(
+      resumedModel.parameters[parameterIndex]!.tensor.data,
+      uninterruptedModel.parameters[parameterIndex]!.tensor.data,
+      `Parameter mismatch: ${uninterruptedModel.parameters[parameterIndex]!.name}`,
+    );
+  }
 });

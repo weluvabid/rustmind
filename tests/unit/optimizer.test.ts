@@ -50,3 +50,122 @@ test('WebGPU AdamW stages updates and leaves parameters untouched on invalid out
   assert.deepEqual([...parameter.data], [1, -2]);
   assert.equal(optimizer.getState().step, 0);
 });
+
+test('AdamW matches an independent two-step reference calculation', () => {
+  const initial = [1.25, -0.75];
+  const gradients = [
+    [0.4, -0.2],
+    [-0.1, 0.3],
+  ];
+  const config = {
+    learningRate: 0.003,
+    beta1: 0.8,
+    beta2: 0.95,
+    epsilon: 1e-7,
+    weightDecay: 0.04,
+  };
+  const parameter = new Tensor(initial, [2], { requiresGrad: true });
+  const optimizer = new AdamW(config);
+  const expected = [...initial];
+  const first = [0, 0];
+  const second = [0, 0];
+
+  for (let step = 1; step <= gradients.length; step += 1) {
+    parameter.grad = Float32Array.from(gradients[step - 1]!);
+    optimizer.step([{ name: 'weight', tensor: parameter }]);
+
+    for (let index = 0; index < expected.length; index += 1) {
+      const gradient = gradients[step - 1]![index]!;
+      first[index] = config.beta1 * first[index]! + (1 - config.beta1) * gradient;
+      second[index] = config.beta2 * second[index]! + (1 - config.beta2) * gradient * gradient;
+      const firstHat = first[index]! / (1 - config.beta1 ** step);
+      const secondHat = second[index]! / (1 - config.beta2 ** step);
+      expected[index] = expected[index]! * (1 - config.learningRate * config.weightDecay)
+        - config.learningRate * firstHat / (Math.sqrt(secondHat) + config.epsilon);
+    }
+  }
+
+  for (let index = 0; index < expected.length; index += 1) {
+    assert.ok(Math.abs(parameter.data[index]! - expected[index]!) < 2e-6);
+  }
+  assert.equal(optimizer.stepNumber, 2);
+});
+
+test('AdamW computes the global gradient norm and clipping scale across parameters', () => {
+  const first = new Tensor([1], [1], { requiresGrad: true });
+  const second = new Tensor([2], [1], { requiresGrad: true });
+  first.grad = Float32Array.of(3);
+  second.grad = Float32Array.of(4);
+  const optimizer = new AdamW({
+    learningRate: 0.01,
+    weightDecay: 0,
+    maxGradientNorm: 1,
+  });
+
+  const result = optimizer.step([
+    { name: 'first', tensor: first },
+    { name: 'second', tensor: second },
+  ]);
+
+  assert.equal(result.gradientNorm, 5);
+  assert.ok(Math.abs(result.clipScale - 0.2) < 1e-12);
+});
+
+test('AdamW rejects a malformed later parameter without partially committing earlier updates', () => {
+  const first = new Tensor([1], [1], { requiresGrad: true });
+  const second = new Tensor([2], [1], { requiresGrad: true });
+  first.grad = Float32Array.of(0.5);
+  second.grad = Float32Array.of(0.25);
+  const optimizer = new AdamW({ learningRate: 0.01 });
+  const originalFirst = first.data[0];
+  const originalSecond = second.data[0];
+  const originalStep = optimizer.stepNumber;
+
+  // Mutating the exposed gradient after construction simulates a corrupted
+  // gradient buffer arriving from an upstream operation.
+  second.grad[0] = Number.POSITIVE_INFINITY;
+  assert.throws(() => optimizer.step([
+    { name: 'first', tensor: first },
+    { name: 'second', tensor: second },
+  ]), /non-finite gradient/i);
+
+  assert.equal(first.data[0], originalFirst);
+  assert.equal(second.data[0], originalSecond);
+  assert.equal(optimizer.stepNumber, originalStep);
+});
+
+
+test('AdamW checkpoint restore produces the same subsequent update', () => {
+  const config = { learningRate: 0.002, beta1: 0.85, beta2: 0.97, weightDecay: 0.03 };
+  const uninterruptedParameter = new Tensor([0.8, -1.2], [2], { requiresGrad: true });
+  const uninterrupted = new AdamW(config);
+  uninterruptedParameter.grad = Float32Array.of(0.3, -0.4);
+  uninterrupted.step([{ name: 'weight', tensor: uninterruptedParameter }]);
+
+  const resumedParameter = new Tensor(uninterruptedParameter.data.slice(), [2], { requiresGrad: true });
+  const resumed = new AdamW(config);
+  resumed.loadState(uninterrupted.getState(), [{ name: 'weight', tensor: resumedParameter }]);
+
+  const nextGradient = Float32Array.of(-0.15, 0.25);
+  uninterruptedParameter.grad = nextGradient.slice();
+  resumedParameter.grad = nextGradient.slice();
+  uninterrupted.step([{ name: 'weight', tensor: uninterruptedParameter }]);
+  resumed.step([{ name: 'weight', tensor: resumedParameter }]);
+
+  assert.deepEqual([...resumedParameter.data], [...uninterruptedParameter.data]);
+  assert.deepEqual(resumed.getState().parameters[0]!.firstMoment, uninterrupted.getState().parameters[0]!.firstMoment);
+  assert.equal(resumed.stepNumber, uninterrupted.stepNumber);
+});
+
+test('AdamW rejects invalid checkpoint moments without replacing current state', () => {
+  const parameter = new Tensor([1], [1], { requiresGrad: true });
+  parameter.grad = Float32Array.of(0.5);
+  const optimizer = new AdamW({ learningRate: 0.01 });
+  optimizer.step([{ name: 'weight', tensor: parameter }]);
+  const before = optimizer.getState();
+  const invalid = optimizer.getState();
+  invalid.parameters[0]!.firstMoment[0] = Number.NaN;
+
+  assert.throws(() => optimizer.loadState(invalid, [{ name: 'weight', tensor: parameter }]), /non-finite optimizer state/i);
+  assert.deepEqual(optimizer.getState(), before);
+});

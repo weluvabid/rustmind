@@ -96,7 +96,6 @@ corpus/
 tests/            Numerical, gradient, unit and integration tests
 benchmarks/       CPU benchmark entrypoint
 examples/         CPU/WebGPU training examples and GPU smoke page
-docs/             Architecture, mathematics and implementation notes
 ```
 
 ## Design decisions
@@ -107,15 +106,6 @@ docs/             Architecture, mathematics and implementation notes
 - CPU tensor operations provide the reference implementation.
 - WebGPU kernels provide GPU execution for the implemented operations.
 - The core library has no UI-framework dependency. A browser demo can consume it through the library API.
-
-## Documentation
-
-- [Architecture](docs/architecture/overview.md)
-- [Mathematics and tensor semantics](docs/mathematics/tensors-and-autograd.md)
-- [GPU execution](docs/implementation/gpu-execution.md)
-- [Training and evaluation](docs/implementation/training-and-evaluation.md)
-- [Evaluation methodology](docs/implementation/evaluation.md)
-- [Execution progress](docs/execution/progress.md)
 
 ## License
 
