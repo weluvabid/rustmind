@@ -1,4 +1,4 @@
-type WorkerRequest = { readonly type: 'run' };
+type WorkerRequest = { readonly type: 'run'; readonly profile?: string };
 type WebGPUProfileProgress = {
   readonly profile: string;
   readonly completedProfiles: number;
@@ -31,7 +31,7 @@ scope.onmessage = async (event): Promise<void> => {
     const { runWebGPUProfileSuite } = await import('./webgpu-profile-suite.js');
     const report = await runWebGPUProfileSuite((progress) => {
       scope.postMessage({ type: 'progress', progress });
-    });
+    }, event.data.profile);
     scope.postMessage({ type: 'result', report });
   } catch (error) {
     scope.postMessage({

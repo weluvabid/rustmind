@@ -26,6 +26,21 @@ const MODEL_PROFILES: readonly { id: string; config: ModelConfig }[] = [
   { id: 'large', config: { ...BASE_CONFIG, dModel: 128, numLayers: 6, ffnDim: 512 } },
 ];
 
+const TRAINING_BATCH_PROFILES = [1, 2, 4, 8].map((batchSize) => ({
+  id: `training-batch-b${batchSize}-s64`, batchSize, sequenceLength: 64,
+}));
+const TRAINING_SEQUENCE_PROFILES = [16, 64, 128, 256].map((sequenceLength) => ({
+  id: `training-sequence-b1-s${sequenceLength}`, batchSize: 1, sequenceLength,
+}));
+const PROFILE_IDS = [
+  ...[16, 64, 128, 256].map((tokens) => `sequence-${tokens}`),
+  ...MODEL_PROFILES.map((profile) => `model-${profile.id}`),
+  ...TRAINING_BATCH_PROFILES.map((profile) => profile.id),
+  ...TRAINING_SEQUENCE_PROFILES.map((profile) => profile.id),
+  ...MODEL_PROFILES.slice(1).map((profile) => `training-model-${profile.id}`),
+  ...MODEL_PROFILES.map((profile) => `device-training-${profile.id}`),
+] as const;
+
 export interface WebGPUProfileProgress {
   readonly profile: string;
   readonly completedProfiles: number;
@@ -641,7 +656,11 @@ async function profileDeviceResidentTraining(
 
 export async function runWebGPUProfileSuite(
   onProgress?: (progress: WebGPUProfileProgress) => void,
+  selectedProfile?: string,
 ): Promise<Record<string, unknown>> {
+  if (selectedProfile !== undefined && !PROFILE_IDS.includes(selectedProfile as typeof PROFILE_IDS[number])) {
+    throw new Error(`Unknown profile "${selectedProfile}". Valid profiles: ${PROFILE_IDS.join(', ')}`);
+  }
   const events = new EventCollector();
   const backend = await WebGPUBackend.create({ onProfileEvent: events.onEvent, enableGpuTimestamps: true });
   const profiled = new ProfiledBackend(backend);
@@ -650,11 +669,20 @@ export async function runWebGPUProfileSuite(
   const training: unknown[] = [];
   const deviceTraining: unknown[] = [];
   const failures: { profile: string; error: string }[] = [];
-  const trainingProfiles = [
-    ...([1, 2, 4, 8] as const).map((batchSize) => [batchSize, 64] as const),
-    ...([16, 64, 128, 256] as const).map((sequenceLength) => [1, sequenceLength] as const),
-  ];
-  const totalProfiles = 4 + MODEL_PROFILES.length + trainingProfiles.length + MODEL_PROFILES.slice(1).length + MODEL_PROFILES.length;
+  const totalProfiles = selectedProfile === undefined ? PROFILE_IDS.length : 1;
+  const checkpoints: { profile: string; leasedBuffers: number; leasedBytes: number; deltaLeasedBuffers: number; deltaLeasedBytes: number }[] = [];
+  const recordPoolCheckpoint = (profile: string): void => {
+    const pool = backend.bufferPool;
+    const previous = checkpoints.at(-1);
+    checkpoints.push({
+      profile,
+      leasedBuffers: pool.leasedCount,
+      leasedBytes: pool.leasedByteLength,
+      deltaLeasedBuffers: pool.leasedCount - (previous?.leasedBuffers ?? 0),
+      deltaLeasedBytes: pool.leasedByteLength - (previous?.leasedBytes ?? 0),
+    });
+  };
+  const shouldRun = (profile: string): boolean => selectedProfile === undefined || selectedProfile === profile;
   let completedProfiles = 0;
   const profileStarted = (profile: string): void => {
     onProgress?.({ profile, completedProfiles, totalProfiles, status: 'running' });
@@ -671,45 +699,55 @@ export async function runWebGPUProfileSuite(
     // Sequence scaling: one fixed small model, increasing prompt lengths, fixed output length.
     for (const promptTokens of [16, 64, 128, 256]) {
       const id = `sequence-${promptTokens}`;
+      if (!shouldRun(id)) continue;
       profileStarted(id);
       let errorMessage: string | undefined;
       try { inference.push(await profileInference(id, BASE_CONFIG, promptTokens, 16, backend, events)); }
       catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
       profileFinished(id, errorMessage);
+      recordPoolCheckpoint(id);
     }
     // Model scaling: same 32-token prompt and 16-token generation across model sizes.
     for (const profile of MODEL_PROFILES) {
       const id = `model-${profile.id}`;
+      if (!shouldRun(id)) continue;
       profileStarted(id);
       let errorMessage: string | undefined;
       try { inference.push(await profileInference(id, profile.config, 32, 16, backend, events)); }
       catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
       profileFinished(id, errorMessage);
+      recordPoolCheckpoint(id);
     }
     // Independent batch, sequence, and model scaling sweeps; CPU and WebGPU use identical model seeds and sampled batch.
-    for (const [batchSize, sequenceLength] of trainingProfiles) {
-      const id = `training-b${batchSize}-s${sequenceLength}`;
+    for (const profile of [...TRAINING_BATCH_PROFILES, ...TRAINING_SEQUENCE_PROFILES]) {
+      const { id, batchSize, sequenceLength } = profile;
+      if (!shouldRun(id)) continue;
       profileStarted(id);
       let errorMessage: string | undefined;
       try { training.push(await profileTraining(id, BASE_CONFIG, batchSize, sequenceLength, backend, events)); }
       catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
       profileFinished(id, errorMessage);
+      recordPoolCheckpoint(id);
     }
     for (const profile of MODEL_PROFILES.slice(1)) {
       const id = `training-model-${profile.id}`;
+      if (!shouldRun(id)) continue;
       profileStarted(id);
       let errorMessage: string | undefined;
       try { training.push(await profileTraining(id, profile.config, 1, 64, backend, events)); }
       catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
       profileFinished(id, errorMessage);
+      recordPoolCheckpoint(id);
     }
     for (const profile of MODEL_PROFILES) {
       const id = `device-training-${profile.id}`;
+      if (!shouldRun(id)) continue;
       profileStarted(id);
       let errorMessage: string | undefined;
       try { deviceTraining.push(await profileDeviceResidentTraining(id, profile.config, profiled, events)); }
       catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
       profileFinished(id, errorMessage);
+      recordPoolCheckpoint(id);
     }
     const pool = backend.bufferPool;
     if (pool.leasedCount !== 0 || pool.leasedByteLength !== 0) {
@@ -719,6 +757,8 @@ export async function runWebGPUProfileSuite(
     const timestampQuery = backend.adapter.features.has('timestamp-query');
     return {
       schemaVersion: 1,
+      selectedProfile: selectedProfile ?? null,
+      availableProfiles: PROFILE_IDS,
       status: failures.length === 0 ? 'passed' : 'failed',
       environment: {
         userAgent: navigator.userAgent, platform: navigator.platform,
@@ -737,8 +777,8 @@ export async function runWebGPUProfileSuite(
         deviceResidentTraining: MODEL_PROFILES.map((profile) => ({ model: profile.id, dModel: profile.config.dModel, layers: profile.config.numLayers, batchSize: 1, sequenceLength: 64, warmupSteps: WARMUPS, measuredSteps: SAMPLES })),
       },
       inference, training, deviceTraining,
-      memory: { poolAcquireCount: pool.acquireCount, poolReuseCount: pool.reuseCount, poolCreatedCount: pool.createdCount, leasedBuffers: pool.leasedCount, leasedBytes: pool.leasedByteLength, peakLeasedBytes: pool.peakLeasedByteLength, cachedBytes: pool.cachedByteLength },
-      correctness: { finiteDeviceTrainingMetrics: deviceTraining.length === MODEL_PROFILES.length && deviceTraining.every((item) => { const profile = item as { elapsedMilliseconds?: number; medianStepMilliseconds?: number; meanLoss?: number; meanGradientNorm?: number; optimizerStep?: number; optimizerUpdateLocation?: string }; return Number.isFinite(profile.elapsedMilliseconds) && Number.isFinite(profile.medianStepMilliseconds) && Number.isFinite(profile.meanLoss) && Number.isFinite(profile.meanGradientNorm) && profile.optimizerStep === WARMUPS + SAMPLES && profile.optimizerUpdateLocation === 'device'; }), allInferenceProfilesMatched: inference.length === 7 && failures.every((failure) => !['sequence-16', 'sequence-64', 'sequence-128', 'sequence-256', 'model-small', 'model-medium', 'model-large'].includes(failure.profile)) && inference.length === 7 && inference.every((item) => (item as { generatedTokensMatched?: boolean; cpu?: { generatedTokensMatched?: boolean } }).generatedTokensMatched === true && (item as { cpu?: { generatedTokensMatched?: boolean } }).cpu?.generatedTokensMatched === true), attemptedInferenceProfiles: 7, completedInferenceProfiles: inference.length, failedInferenceProfiles: failures.filter((failure) => ['sequence-16', 'sequence-64', 'sequence-128', 'sequence-256', 'model-small', 'model-medium', 'model-large'].includes(failure.profile)).map((failure) => failure.profile), finiteTrainingMetrics: training.length === 10, noOutstandingGpuBufferLeases: pool.leasedCount === 0 && pool.leasedByteLength === 0 },
+      memory: { poolAcquireCount: pool.acquireCount, poolReuseCount: pool.reuseCount, poolCreatedCount: pool.createdCount, leasedBuffers: pool.leasedCount, leasedBytes: pool.leasedByteLength, peakLeasedBytes: pool.peakLeasedByteLength, cachedBytes: pool.cachedByteLength, profileCheckpoints: checkpoints },
+      correctness: { finiteDeviceTrainingMetrics: selectedProfile === undefined ? deviceTraining.length === MODEL_PROFILES.length && deviceTraining.every((item) => { const profile = item as { elapsedMilliseconds?: number; medianStepMilliseconds?: number; meanLoss?: number; meanGradientNorm?: number; optimizerStep?: number; optimizerUpdateLocation?: string }; return Number.isFinite(profile.elapsedMilliseconds) && Number.isFinite(profile.medianStepMilliseconds) && Number.isFinite(profile.meanLoss) && Number.isFinite(profile.meanGradientNorm) && profile.optimizerStep === WARMUPS + SAMPLES && profile.optimizerUpdateLocation === 'device'; }) : null, allInferenceProfilesMatched: selectedProfile === undefined ? inference.length === 7 && failures.every((failure) => !['sequence-16', 'sequence-64', 'sequence-128', 'sequence-256', 'model-small', 'model-medium', 'model-large'].includes(failure.profile)) && inference.every((item) => (item as { generatedTokensMatched?: boolean; cpu?: { generatedTokensMatched?: boolean } }).generatedTokensMatched === true && (item as { cpu?: { generatedTokensMatched?: boolean } }).cpu?.generatedTokensMatched === true) : null, attemptedInferenceProfiles: selectedProfile === undefined ? 7 : null, completedInferenceProfiles: inference.length, failedInferenceProfiles: failures.filter((failure) => ['sequence-16', 'sequence-64', 'sequence-128', 'sequence-256', 'model-small', 'model-medium', 'model-large'].includes(failure.profile)).map((failure) => failure.profile), finiteTrainingMetrics: selectedProfile === undefined ? training.length === 10 : null, noOutstandingGpuBufferLeases: pool.leasedCount === 0 && pool.leasedByteLength === 0, scope: selectedProfile === undefined ? 'complete-suite' : 'single-profile' },
       failures,
       durationMilliseconds: performance.now() - started,
     };

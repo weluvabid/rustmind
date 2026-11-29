@@ -97,7 +97,7 @@ python3 -m http.server 8000
 
 Open `http://localhost:8000/examples/webgpu-smoke.html`. The validation runs the WGSL kernels against the CPU reference, checks Transformer forward/backward and device-resident AdamW updates, exercises multi-step training, saves and restores an IndexedDB checkpoint, compares resumed training with an uninterrupted run, and verifies buffer release.
 
-Open `http://localhost:8000/examples/webgpu-profile-suite.html` to run the complete CPU/WebGPU workload matrix plus separate device-resident training profiles for the small, medium and large models. The page downloads the resulting JSON report.
+Open `http://localhost:8000/examples/webgpu-profile-suite.html` to run the complete CPU/WebGPU workload matrix plus separate device-resident training profiles for the small, medium and large models. Use the Workload selector to run one profile in isolation; each isolated run creates a fresh backend and reports outstanding GPU buffer leases after cleanup. The JSON report includes per-profile lease checkpoints.
 
 ## Project layout
 

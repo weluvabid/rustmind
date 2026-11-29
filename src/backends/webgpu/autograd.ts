@@ -91,11 +91,13 @@ export class GpuAutogradGraph {
     const requiresGrad = left.requiresGrad || right.requiresGrad;
     const backward: BackwardOperation | undefined = requiresGrad ? async (gradient) => {
       if (left.requiresGrad) {
-        const rightTranspose = await this.batch.transpose(right.data);
+        // The transpose is an intermediate command-batch output, not a graph
+        // value. Own it explicitly so graph.dispose() releases its GPU buffer.
+        const rightTranspose = this.own(await this.batch.transpose(right.data));
         await this.accumulate(left, await this.batch.matmul(gradient, rightTranspose));
       }
       if (right.requiresGrad) {
-        const leftTranspose = await this.batch.transpose(left.data);
+        const leftTranspose = this.own(await this.batch.transpose(left.data));
         await this.accumulate(right, await this.batch.matmul(leftTranspose, gradient));
       }
     } : undefined;
