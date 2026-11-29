@@ -1,5 +1,5 @@
 import { WebGPUBackend } from '../src/backends/webgpu/webgpu-backend.js';
-import { Tensor, gelu, layerNorm, softmax } from '../src/tensor/tensor.js';
+import { Tensor, crossEntropy, gelu, layerNorm, softmax } from '../src/tensor/tensor.js';
 import { AdamW } from '../src/optim/adamw.js';
 import { Transformer } from '../src/nn/transformer.js';
 import { TokenDataset } from '../src/dataset/token-dataset.js';
@@ -7,6 +7,7 @@ import { Trainer } from '../src/training/trainer.js';
 import { Generator } from '../src/inference/generator.js';
 import { WebGPUResidentDecoder } from '../src/inference/webgpu-resident.js';
 import { GpuAutogradGraph } from '../src/backends/webgpu/autograd.js';
+import { computeTransformerGradientsWebGPU } from '../src/nn/gpu-transformer-training.js';
 
 export interface WebGPUSmokeReport {
   readonly status: 'passed';
@@ -33,6 +34,8 @@ export interface WebGPUSmokeReport {
     readonly loss: number;
     readonly gradientNorm: number;
     readonly cpuGpuMaxAbsoluteError: number;
+    readonly autogradLossAbsoluteError: number;
+    readonly autogradMaxParameterGradientAbsoluteError: number;
   };
 }
 
@@ -357,12 +360,99 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       seed: 20261129,
     });
     const batch = dataset.sampleBatch(1, 4, trainer.random);
-    const training = await timed(timings, 'transformerGpuTrainingStep', () => trainer.trainBatchWebGPU(batch, backend));
+
+    // Compare the complete GPU autograd graph against the eager CPU reference
+    // before either optimizer mutates the shared model parameters.
+    model.zeroGrad();
+    const cpuTrainingLogits = model.forward(batch.inputs, {
+      batchSize: batch.batchSize,
+      sequenceLength: batch.sequenceLength,
+    });
+    const cpuTrainingLoss = crossEntropy(cpuTrainingLogits, batch.targets);
+    cpuTrainingLoss.backward();
+    const cpuParameterGradients = new Map(
+      model.parameters.map((entry) => [entry.name, entry.tensor.grad!.slice()] as const),
+    );
+    const gpuAutograd = await timed(
+      timings,
+      'transformerGpuAutogradForwardBackward',
+      () => computeTransformerGradientsWebGPU(
+        model, batch.inputs, batch.targets, batch.batchSize, batch.sequenceLength, backend,
+      ),
+    );
+    assertClose(
+      Float32Array.of(gpuAutograd.loss),
+      cpuTrainingLoss.data,
+      3e-3,
+      'GPU Transformer cross-entropy loss',
+    );
+    let maximumGradientError = 0;
+    for (const entry of model.parameters) {
+      const reference = cpuParameterGradients.get(entry.name);
+      const actual = gpuAutograd.gradients.get(entry.name);
+      if (reference === undefined || actual === undefined) {
+        throw new Error(`Missing CPU/GPU Transformer gradient for ${entry.name}`);
+      }
+      maximumGradientError = Math.max(
+        maximumGradientError,
+        assertClose(actual, reference, 5e-3, `GPU Transformer gradient ${entry.name}`),
+      );
+    }
+    model.zeroGrad();
+
+    // Batch > 1 exercises the batch/head interleave in QKV splitting, head
+    // merging, position-embedding reduction and tied-embedding accumulation.
+    const multiBatchInputs = Int32Array.of(256, 82, 117, 256, 80, 111);
+    const multiBatchTargets = Int32Array.of(82, 117, 115, 80, 111, 99);
+    const multiBatchCpuLogits = model.forward(multiBatchInputs, {
+      batchSize: 2,
+      sequenceLength: 3,
+    });
+    const multiBatchCpuLoss = crossEntropy(multiBatchCpuLogits, multiBatchTargets);
+    multiBatchCpuLoss.backward();
+    const multiBatchCpuGradients = new Map(
+      model.parameters.map((entry) => [entry.name, entry.tensor.grad!.slice()] as const),
+    );
+    const multiBatchGpu = await timed(
+      timings,
+      'transformerGpuAutogradBatch2',
+      () => computeTransformerGradientsWebGPU(
+        model, multiBatchInputs, multiBatchTargets, 2, 3, backend,
+      ),
+    );
+    assertClose(
+      Float32Array.of(multiBatchGpu.loss),
+      multiBatchCpuLoss.data,
+      3e-3,
+      'Batch-2 GPU Transformer loss',
+    );
+    for (const entry of model.parameters) {
+      const reference = multiBatchCpuGradients.get(entry.name);
+      const actual = multiBatchGpu.gradients.get(entry.name);
+      if (reference === undefined || actual === undefined) {
+        throw new Error(`Missing batch-2 CPU/GPU Transformer gradient for ${entry.name}`);
+      }
+      maximumGradientError = Math.max(
+        maximumGradientError,
+        assertClose(actual, reference, 5e-3, `Batch-2 GPU Transformer gradient ${entry.name}`),
+      );
+    }
+    model.zeroGrad();
+
+    const training = await timed(
+      timings,
+      'transformerGpuTrainingStep',
+      () => trainer.trainBatchWebGPU(batch, backend),
+    );
 
     if (!Number.isFinite(training.loss) || !Number.isFinite(training.gradientNorm)) {
       throw new Error('GPU training produced a non-finite loss or gradient norm');
     }
-    checks.push('Transformer CPU/GPU forward parity and one GPU training step');
+    if (Math.abs(training.loss - gpuAutograd.loss) > 3e-3) {
+      throw new Error(`GPU Trainer loss changed before the first optimizer update: ${training.loss} vs ${gpuAutograd.loss}`);
+    }
+    checks.push('Full Transformer GPU autograd matches CPU loss and every parameter gradient at batch sizes 1 and 2');
+    checks.push('Transformer CPU/GPU forward parity and one GPU-resident-graph training step');
 
     // Validate the full resident prompt-prefill and incremental decode logits,
     // not merely their sampled token IDs. This covers the new embedding,
@@ -553,6 +643,8 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
         loss: training.loss,
         gradientNorm: training.gradientNorm,
         cpuGpuMaxAbsoluteError,
+        autogradLossAbsoluteError: Math.abs(gpuAutograd.loss - cpuTrainingLoss.data[0]!),
+        autogradMaxParameterGradientAbsoluteError: maximumGradientError,
       },
     };
   } finally {

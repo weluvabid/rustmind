@@ -207,8 +207,36 @@ The sequence-256 cached path used 2.8 ms median GPU-resident prefill and 1.4 ms 
 
 The P8.1 buffer-pool report recorded zero outstanding leases, 11.62 MB peak leased bytes and 87.10 MB cached bytes after profiling.
 
-## 9. P9 device-resident autograd work
+## 9. P9 device-resident autograd and Transformer training
 
-P9 introduces a device-resident reverse-mode graph alongside the CPU `Tensor` engine. Its initial primitive set covers rank-2 matrix multiplication, elementwise addition/multiplication, scaling, GELU, softmax, LayerNorm, scalar sum/mean and reverse-mode gradient accumulation. The browser smoke test compares loss and gradients against the CPU reference for a matrix-multiply → GELU → LayerNorm objective.
+### P9.1 autograd primitives
 
-The P9 smoke report is the next hardware measurement to append here. It should record graph build/submit time, loss and gradient maximum absolute error, upload/readback totals, and outstanding GPU buffer leases.
+P9 adds `GpuAutogradGraph` alongside the CPU `Tensor` engine. Its primitive graph covers matrix multiplication, elementwise addition/multiplication, scaling, GELU, softmax, LayerNorm, scalar reduction and reverse-mode gradient accumulation. Forward activations and gradients are stored in GPU buffers and encoded into a command batch.
+
+The browser smoke test compares the loss and gradients for a matrix-multiply → GELU → LayerNorm objective against the CPU tensor reference.
+
+### P9.2 complete Transformer graph integration
+
+The training graph now covers the complete decoder-only Transformer:
+
+- Token and position embedding lookup, including backward scatter/reduction into the tied embedding table.
+- Pre-LayerNorm attention and feed-forward blocks.
+- QKV projection, causal multi-head attention, head merge and attention output projection.
+- GELU feed-forward projection and residual connections.
+- Final LayerNorm, tied output projection and stable cross-entropy.
+- Backward gradients for every named model parameter, including the shared token embedding.
+
+`Trainer.trainBatchWebGPU()` selects this graph when the backend exposes the GPU autograd interface. Each step uploads the current model parameters, performs forward and backward operations in the GPU command batch, then reads back the final parameter gradients. The existing CPU `AdamW` remains the canonical optimizer and checkpoint state; it applies updates to the host model parameters, which are uploaded for the next step. The earlier async-operation training path remains available for non-WebGPU backends.
+
+The browser smoke suite compares GPU and CPU loss and every named parameter gradient for batch sizes 1 and 2. The full profile suite delegates GPU tensor creation, command-batch creation and readback through its profiling backend so its batch-size matrix exercises this training path.
+
+### P9.2 local verification
+
+| Check | Result |
+|---|---:|
+| TypeScript strict check | Passed |
+| Existing automated test suite | 77 / 77 passed |
+| Browser smoke coverage added | Full Transformer loss/gradient parity at batch sizes 1 and 2 |
+| Hardware benchmark | Awaiting the next Mac Studio browser run |
+
+The next profile should record full GPU-graph training-step latency, parameter-gradient readback bytes/calls, loss and per-parameter gradient maximum absolute error, and buffer leases after the run. Keep the same seed, warm-up count, measured-sample count, model scaling and batch/sequence matrix so the P9 result can be compared with P8.1.

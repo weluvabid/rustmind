@@ -5,6 +5,8 @@ import { crossEntropy } from '../tensor/tensor.js';
 import { AdamW } from '../optim/adamw.js';
 import type { AdamWBackend, AdamWConfig } from '../optim/adamw.js';
 import { Transformer } from '../nn/transformer.js';
+import type { GpuAutogradBackend } from '../backends/webgpu/autograd.js';
+import { computeTransformerGradientsWebGPU } from '../nn/gpu-transformer-training.js';
 
 export interface TrainerConfig {
   readonly batchSize: number;
@@ -29,6 +31,15 @@ export interface TrainingRunResult {
   readonly completedSteps: number;
   readonly stopped: boolean;
   readonly lastStep: TrainingStepResult | null;
+}
+
+function supportsGpuAutogradBackend(
+  backend: AsyncMathBackend & AdamWBackend,
+): backend is AsyncMathBackend & AdamWBackend & GpuAutogradBackend {
+  const candidate = backend as Partial<GpuAutogradBackend>;
+  return typeof candidate.createCommandBatch === 'function'
+    && typeof candidate.createGpuTensor === 'function'
+    && typeof candidate.readGpuTensor === 'function';
 }
 
 export class Trainer {
@@ -98,6 +109,10 @@ export class Trainer {
     batch: TrainingBatch,
     backend: AsyncMathBackend & AdamWBackend,
   ): Promise<TrainingStepResult> {
+    if (supportsGpuAutogradBackend(backend)) {
+      return this.trainBatchGpuAutograd(batch, backend);
+    }
+
     if (batch.batchSize !== this.config.batchSize || batch.sequenceLength !== this.config.sequenceLength) {
       throw new RangeError('Training batch dimensions do not match trainer configuration');
     }
@@ -129,6 +144,54 @@ export class Trainer {
     return {
       step: this.steps,
       loss: loss.data[0]!,
+      gradientNorm: update.gradientNorm,
+      clipScale: update.clipScale,
+    };
+  }
+
+  private async trainBatchGpuAutograd(
+    batch: TrainingBatch,
+    backend: GpuAutogradBackend,
+  ): Promise<TrainingStepResult> {
+    if (batch.batchSize !== this.config.batchSize || batch.sequenceLength !== this.config.sequenceLength) {
+      throw new RangeError('Training batch dimensions do not match trainer configuration');
+    }
+    const expectedSize = batch.batchSize * batch.sequenceLength;
+    if (batch.inputs.length !== expectedSize || batch.targets.length !== expectedSize) {
+      throw new RangeError('Training batch arrays do not match batch dimensions');
+    }
+    if (batch.sequenceLength > this.model.config.contextLength) {
+      throw new RangeError('Training batch exceeds model context length');
+    }
+
+    const result = await computeTransformerGradientsWebGPU(
+      this.model,
+      batch.inputs,
+      batch.targets,
+      batch.batchSize,
+      batch.sequenceLength,
+      backend,
+    );
+    if (!Number.isFinite(result.loss)) {
+      throw new RangeError('GPU training loss is non-finite');
+    }
+
+    // Publish the complete gradient set only after every GPU readback succeeds.
+    // AdamW stages all parameter/moment updates before mutating canonical state.
+    this.model.zeroGrad();
+    for (const parameter of this.model.parameters) {
+      const gradient = result.gradients.get(parameter.name);
+      if (gradient === undefined || gradient.length !== parameter.tensor.size) {
+        throw new Error(`GPU training did not produce a valid gradient for ${parameter.name}`);
+      }
+      parameter.tensor.grad = gradient;
+    }
+
+    const update = this.optimizer.step(this.model.parameters);
+    this.steps += 1;
+    return {
+      step: this.steps,
+      loss: result.loss,
       gradientNorm: update.gradientNorm,
       clipScale: update.clipScale,
     };

@@ -711,3 +711,359 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   beta_gradient[column] = beta_sum;
 }
 `;
+
+
+export const BIAS_ADD_BACKWARD_SHADER = /* wgsl */ `
+struct Dimensions { rows: u32, width: u32, _pad0: u32, _pad1: u32 };
+@group(0) @binding(0) var<storage, read> upstream: array<f32>;
+@group(0) @binding(1) var<storage, read_write> bias_gradient: array<f32>;
+@group(0) @binding(2) var<uniform> dims: Dimensions;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let column = gid.x;
+  if (column >= dims.width) { return; }
+  var total = 0.0;
+  for (var row = 0u; row < dims.rows; row += 1u) {
+    total += upstream[row * dims.width + column];
+  }
+  bias_gradient[column] = total;
+}
+`;
+
+export const EMBEDDING_SEQUENCE_BATCH_SHADER = /* wgsl */ `
+struct Dimensions {
+  batch_size: u32,
+  sequence_length: u32,
+  vocab_size: u32,
+  context_length: u32,
+  d_model: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+};
+@group(0) @binding(0) var<storage, read> token_embedding: array<f32>;
+@group(0) @binding(1) var<storage, read> position_embedding: array<f32>;
+@group(0) @binding(2) var<storage, read> token_ids: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
+@group(0) @binding(4) var<uniform> dims: Dimensions;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let index = gid.x;
+  let total = dims.batch_size * dims.sequence_length * dims.d_model;
+  if (index >= total) { return; }
+  let token_position = index / dims.d_model;
+  let sequence_position = token_position % dims.sequence_length;
+  let dimension = index % dims.d_model;
+  let token_id = u32(token_ids[token_position]);
+  output[index] = token_embedding[token_id * dims.d_model + dimension]
+    + position_embedding[sequence_position * dims.d_model + dimension];
+}
+`;
+
+export const EMBEDDING_BACKWARD_SHADER = /* wgsl */ `
+struct Dimensions {
+  batch_size: u32,
+  sequence_length: u32,
+  vocab_size: u32,
+  context_length: u32,
+  d_model: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+};
+@group(0) @binding(0) var<storage, read> token_ids: array<f32>;
+@group(0) @binding(1) var<storage, read> upstream: array<f32>;
+@group(0) @binding(2) var<storage, read_write> token_gradient: array<f32>;
+@group(0) @binding(3) var<storage, read_write> position_gradient: array<f32>;
+@group(0) @binding(4) var<uniform> dims: Dimensions;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let index = gid.x;
+  let token_count = dims.vocab_size * dims.d_model;
+  let position_count = dims.context_length * dims.d_model;
+  let total = max(token_count, position_count);
+
+  if (index < token_count) {
+    let token_id = index / dims.d_model;
+    let dimension = index % dims.d_model;
+    var sum = 0.0;
+    let positions = dims.batch_size * dims.sequence_length;
+    for (var position = 0u; position < positions; position += 1u) {
+      if (u32(token_ids[position]) == token_id) {
+        sum += upstream[position * dims.d_model + dimension];
+      }
+    }
+    token_gradient[index] = sum;
+  }
+
+  if (index < position_count) {
+    let position_id = index / dims.d_model;
+    let dimension = index % dims.d_model;
+    var sum = 0.0;
+    if (position_id < dims.sequence_length) {
+      for (var batch = 0u; batch < dims.batch_size; batch += 1u) {
+        let row = batch * dims.sequence_length + position_id;
+        sum += upstream[row * dims.d_model + dimension];
+      }
+    }
+    position_gradient[index] = sum;
+  }
+}
+`;
+
+export const QKV_SPLIT_SHADER = /* wgsl */ `
+struct Dimensions {
+  batch_size: u32,
+  sequence_length: u32,
+  d_model: u32,
+  heads: u32,
+  head_dimension: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+};
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> query: array<f32>;
+@group(0) @binding(2) var<storage, read_write> key_transposed: array<f32>;
+@group(0) @binding(3) var<storage, read_write> value: array<f32>;
+@group(0) @binding(4) var<uniform> dims: Dimensions;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let index = gid.x;
+  let total = dims.batch_size * dims.heads * dims.sequence_length * dims.head_dimension;
+  if (index >= total) { return; }
+
+  let sequence_index = index / dims.head_dimension;
+  let dimension = index % dims.head_dimension;
+  let sequence_position = sequence_index % dims.sequence_length;
+  let batch_head = sequence_index / dims.sequence_length;
+  let batch = batch_head / dims.heads;
+  let head = batch_head % dims.heads;
+  let row = batch * dims.sequence_length + sequence_position;
+  let feature = head * dims.head_dimension + dimension;
+  let source = row * (3u * dims.d_model);
+
+  query[index] = input[source + feature];
+  value[index] = input[source + 2u * dims.d_model + feature];
+
+  let key_index = batch_head * dims.head_dimension * dims.sequence_length
+    + dimension * dims.sequence_length + sequence_position;
+  key_transposed[key_index] = input[source + dims.d_model + feature];
+}
+`;
+
+export const ATTENTION_MERGE_HEADS_SHADER = /* wgsl */ `
+struct Dimensions {
+  batch_size: u32,
+  sequence_length: u32,
+  d_model: u32,
+  heads: u32,
+  head_dimension: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+};
+@group(0) @binding(0) var<storage, read> heads_input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<f32>;
+@group(0) @binding(2) var<uniform> dims: Dimensions;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let index = gid.x;
+  let total = dims.batch_size * dims.sequence_length * dims.d_model;
+  if (index >= total) { return; }
+  let row = index / dims.d_model;
+  let feature = index % dims.d_model;
+  let batch = row / dims.sequence_length;
+  let sequence_position = row % dims.sequence_length;
+  let head = feature / dims.head_dimension;
+  let dimension = feature % dims.head_dimension;
+  let batch_head = batch * dims.heads + head;
+  let source = (batch_head * dims.sequence_length + sequence_position) * dims.head_dimension + dimension;
+  output[index] = heads_input[source];
+}
+`;
+
+export const ATTENTION_SPLIT_GRADIENT_SHADER = /* wgsl */ `
+struct Dimensions {
+  batch_size: u32,
+  sequence_length: u32,
+  d_model: u32,
+  heads: u32,
+  head_dimension: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+};
+@group(0) @binding(0) var<storage, read> upstream: array<f32>;
+@group(0) @binding(1) var<storage, read_write> heads_gradient: array<f32>;
+@group(0) @binding(2) var<uniform> dims: Dimensions;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let index = gid.x;
+  let total = dims.batch_size * dims.heads * dims.sequence_length * dims.head_dimension;
+  if (index >= total) { return; }
+  let sequence_index = index / dims.head_dimension;
+  let dimension = index % dims.head_dimension;
+  let sequence_position = sequence_index % dims.sequence_length;
+  let batch_head = sequence_index / dims.sequence_length;
+  let batch = batch_head / dims.heads;
+  let head = batch_head % dims.heads;
+  let row = batch * dims.sequence_length + sequence_position;
+  let feature = head * dims.head_dimension + dimension;
+  heads_gradient[index] = upstream[row * dims.d_model + feature];
+}
+`;
+
+export const QKV_GRADIENT_MERGE_SHADER = /* wgsl */ `
+struct Dimensions {
+  batch_size: u32,
+  sequence_length: u32,
+  d_model: u32,
+  heads: u32,
+  head_dimension: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+};
+@group(0) @binding(0) var<storage, read> query_gradient: array<f32>;
+@group(0) @binding(1) var<storage, read> key_gradient: array<f32>;
+@group(0) @binding(2) var<storage, read> value_gradient: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
+@group(0) @binding(4) var<uniform> dims: Dimensions;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let index = gid.x;
+  let total = dims.batch_size * dims.sequence_length * 3u * dims.d_model;
+  if (index >= total) { return; }
+
+  let row = index / (3u * dims.d_model);
+  let feature = index % (3u * dims.d_model);
+  let batch = row / dims.sequence_length;
+  let sequence_position = row % dims.sequence_length;
+  var head = 0u;
+  var dimension = 0u;
+  var batch_head = 0u;
+  var source = 0u;
+
+  if (feature < dims.d_model) {
+    head = feature / dims.head_dimension;
+    dimension = feature % dims.head_dimension;
+    batch_head = batch * dims.heads + head;
+    source = (batch_head * dims.sequence_length + sequence_position) * dims.head_dimension + dimension;
+    output[index] = query_gradient[source];
+  } else if (feature < 2u * dims.d_model) {
+    let key_feature = feature - dims.d_model;
+    head = key_feature / dims.head_dimension;
+    dimension = key_feature % dims.head_dimension;
+    batch_head = batch * dims.heads + head;
+    source = (batch_head * dims.head_dimension + dimension) * dims.sequence_length + sequence_position;
+    output[index] = key_gradient[source];
+  } else {
+    let value_feature = feature - 2u * dims.d_model;
+    head = value_feature / dims.head_dimension;
+    dimension = value_feature % dims.head_dimension;
+    batch_head = batch * dims.heads + head;
+    source = (batch_head * dims.sequence_length + sequence_position) * dims.head_dimension + dimension;
+    output[index] = value_gradient[source];
+  }
+}
+`;
+
+export const BATCHED_MATMUL_BACKWARD_SHADER = /* wgsl */ `
+struct Dimensions {
+  batch_count: u32,
+  rows: u32,
+  inner: u32,
+  columns: u32,
+};
+@group(0) @binding(0) var<storage, read> left: array<f32>;
+@group(0) @binding(1) var<storage, read> right: array<f32>;
+@group(0) @binding(2) var<storage, read> upstream: array<f32>;
+@group(0) @binding(3) var<storage, read_write> left_gradient: array<f32>;
+@group(0) @binding(4) var<storage, read_write> right_gradient: array<f32>;
+@group(0) @binding(5) var<uniform> dims: Dimensions;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let index = gid.x;
+  let left_size = dims.batch_count * dims.rows * dims.inner;
+  let right_size = dims.batch_count * dims.inner * dims.columns;
+  let total = max(left_size, right_size);
+
+  if (index < left_size) {
+    let batch = index / (dims.rows * dims.inner);
+    let within = index % (dims.rows * dims.inner);
+    let row = within / dims.inner;
+    let inner_index = within % dims.inner;
+    var sum = 0.0;
+    for (var column = 0u; column < dims.columns; column += 1u) {
+      let upstream_index = batch * dims.rows * dims.columns + row * dims.columns + column;
+      let right_index = batch * dims.inner * dims.columns + inner_index * dims.columns + column;
+      sum += upstream[upstream_index] * right[right_index];
+    }
+    left_gradient[index] = sum;
+  }
+
+  if (index < right_size) {
+    let batch = index / (dims.inner * dims.columns);
+    let within = index % (dims.inner * dims.columns);
+    let inner_index = within / dims.columns;
+    let column = within % dims.columns;
+    var sum = 0.0;
+    for (var row = 0u; row < dims.rows; row += 1u) {
+      let left_index = batch * dims.rows * dims.inner + row * dims.inner + inner_index;
+      let upstream_index = batch * dims.rows * dims.columns + row * dims.columns + column;
+      sum += left[left_index] * upstream[upstream_index];
+    }
+    right_gradient[index] = sum;
+  }
+}
+`;
+
+export const CROSS_ENTROPY_FORWARD_SHADER = /* wgsl */ `
+struct Dimensions { rows: u32, vocabulary: u32, _pad0: u32, _pad1: u32 };
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(1) var<storage, read> targets: array<f32>;
+@group(0) @binding(2) var<storage, read_write> probabilities: array<f32>;
+@group(0) @binding(3) var<storage, read_write> row_losses: array<f32>;
+@group(0) @binding(4) var<uniform> dims: Dimensions;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let row = gid.x;
+  if (row >= dims.rows) { return; }
+  let offset = row * dims.vocabulary;
+  var maximum = -3.402823e+38;
+  for (var column = 0u; column < dims.vocabulary; column += 1u) {
+    maximum = max(maximum, logits[offset + column]);
+  }
+  var denominator = 0.0;
+  for (var column = 0u; column < dims.vocabulary; column += 1u) {
+    denominator += exp(logits[offset + column] - maximum);
+  }
+  let log_normalizer = maximum + log(denominator);
+  let target = u32(targets[row]);
+  row_losses[row] = log_normalizer - logits[offset + target];
+  for (var column = 0u; column < dims.vocabulary; column += 1u) {
+    probabilities[offset + column] = exp(logits[offset + column] - maximum) / denominator;
+  }
+}
+`;
+
+export const CROSS_ENTROPY_BACKWARD_SHADER = /* wgsl */ `
+struct Dimensions { rows: u32, vocabulary: u32, _pad0: u32, _pad1: u32 };
+@group(0) @binding(0) var<storage, read> probabilities: array<f32>;
+@group(0) @binding(1) var<storage, read> targets: array<f32>;
+@group(0) @binding(2) var<storage, read> upstream: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
+@group(0) @binding(4) var<uniform> dims: Dimensions;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let index = gid.x;
+  let total = dims.rows * dims.vocabulary;
+  if (index >= total) { return; }
+  let row = index / dims.vocabulary;
+  let column = index % dims.vocabulary;
+  let target = u32(targets[row]);
+  let one_hot = select(0.0, 1.0, column == target);
+  output[index] = (probabilities[index] - one_hot) * upstream[row];
+}
+`;

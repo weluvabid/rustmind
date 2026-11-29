@@ -142,6 +142,9 @@ class ProfiledBackend implements AsyncMathBackend, AdamWBackend {
     return this.inner.createGpuTensor(data, shape, label);
   }
   createCommandBatch() { return this.inner.createCommandBatch(); }
+  readGpuTensor(tensor: Parameters<WebGPUBackend['readGpuTensor']>[0]) {
+    return this.inner.readGpuTensor(tensor);
+  }
   private shape(name: string, shape: string): void { const item = this.operations.get(name) ?? { calls: 0, inputBytes: 0, outputBytes: 0, durations: [], shapes: new Map<string, number>() }; item.shapes.set(shape, (item.shapes.get(shape) ?? 0) + 1); this.operations.set(name, item); }
   report() {
     return Object.fromEntries([...this.operations].map(([name, item]) => [name, { calls: item.calls, inputBytes: item.inputBytes, outputBytes: item.outputBytes, shapeHistogram: Object.fromEntries(item.shapes), ...summarize(item.durations) }]));
