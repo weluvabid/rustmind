@@ -29,6 +29,62 @@ export interface ForwardOptions {
   readonly trackGradients?: boolean;
 }
 
+/** Per-layer attention keys and values for single-token autoregressive inference. */
+export interface TransformerKVCache {
+  length: number;
+  readonly layers: { key: Float32Array; value: Float32Array }[];
+}
+
+function appendKey(
+  previous: Float32Array,
+  current: Float32Array,
+  heads: number,
+  headDimension: number,
+  previousLength: number,
+): Float32Array {
+  const nextLength = previousLength + 1;
+  const output = new Float32Array(heads * headDimension * nextLength);
+
+  for (let head = 0; head < heads; head += 1) {
+    for (let dimension = 0; dimension < headDimension; dimension += 1) {
+      const sourceOffset = (head * headDimension + dimension) * previousLength;
+      const targetOffset = (head * headDimension + dimension) * nextLength;
+
+      if (previousLength > 0) {
+        output.set(previous.subarray(sourceOffset, sourceOffset + previousLength), targetOffset);
+      }
+
+      output[targetOffset + previousLength] = current[head * headDimension + dimension]!;
+    }
+  }
+
+  return output;
+}
+
+function appendValue(
+  previous: Float32Array,
+  current: Float32Array,
+  heads: number,
+  headDimension: number,
+  previousLength: number,
+): Float32Array {
+  const output = new Float32Array(heads * (previousLength + 1) * headDimension);
+
+  for (let head = 0; head < heads; head += 1) {
+    const sourceOffset = head * previousLength * headDimension;
+    const targetOffset = head * (previousLength + 1) * headDimension;
+
+    if (previousLength > 0) {
+      output.set(previous.subarray(sourceOffset, sourceOffset + previousLength * headDimension), targetOffset);
+    }
+
+    output.set(current.subarray(head * headDimension, (head + 1) * headDimension),
+      targetOffset + previousLength * headDimension);
+  }
+
+  return output;
+}
+
 function initializeLinear(
   inputSize: number,
   outputSize: number,
@@ -71,6 +127,30 @@ async function linearAsync(
 }
 
 
+function validateKVCache(
+  cache: TransformerKVCache,
+  layerCount: number,
+  heads: number,
+  headDimension: number,
+  contextLength: number,
+): void {
+  if (!Number.isSafeInteger(cache.length) || cache.length < 0 || cache.length >= contextLength
+    || cache.layers.length !== layerCount) {
+    throw new RangeError('Invalid or full Transformer KV cache');
+  }
+
+  const expectedKeyLength = heads * headDimension * cache.length;
+  const expectedValueLength = expectedKeyLength;
+
+  for (const [index, layer] of cache.layers.entries()) {
+    if (!(layer.key instanceof Float32Array) || !(layer.value instanceof Float32Array)
+      || layer.key.length !== expectedKeyLength || layer.value.length !== expectedValueLength) {
+      throw new RangeError(`Invalid KV cache storage for layer ${index}`);
+    }
+  }
+}
+
+
 export class Transformer {
   readonly config: ModelConfig;
   readonly tokenEmbedding: Tensor;
@@ -80,6 +160,8 @@ export class Transformer {
   readonly parameters: readonly NamedParameter[];
   readonly parameterCount: number;
   private readonly causalMaskCache = new Map<number, Tensor>();
+  private readonly kvCaches = new WeakSet<TransformerKVCache>();
+  private readonly activeKVCacheUpdates = new WeakSet<TransformerKVCache>();
 
   constructor(config: ModelConfig = DEFAULT_MODEL_CONFIG, seed = 0x52555354) {
     validateModelConfig(config);
@@ -298,6 +380,161 @@ export class Transformer {
       trackGradients,
     );
     return normalizedOutput.matmulAsync(this.tokenEmbedding.transpose(), backend, trackGradients);
+  }
+
+  /** Creates an empty cache owned by this model's inference configuration. */
+  createKVCache(): TransformerKVCache {
+    const cache: TransformerKVCache = {
+      length: 0,
+      layers: this.blocks.map(() => ({ key: new Float32Array(0), value: new Float32Array(0) })),
+    };
+    this.kvCaches.add(cache);
+    return cache;
+  }
+
+  /** Runs one CPU inference token and atomically appends its per-layer K/V state. */
+  forwardTokenWithCache(tokenId: number, cache: TransformerKVCache): Tensor {
+    if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= this.config.vocabSize) {
+      throw new RangeError(`Token ID ${tokenId} is outside vocabulary range [0, ${this.config.vocabSize})`);
+    }
+
+    const { dModel, numHeads, layerNormEpsilon, contextLength } = this.config;
+    const headDimension = dModel / numHeads;
+    if (!this.kvCaches.has(cache)) {
+      throw new Error('KV cache was not created by this Transformer');
+    }
+    if (this.activeKVCacheUpdates.has(cache)) {
+      throw new Error('Concurrent updates to the same Transformer KV cache are not supported');
+    }
+    validateKVCache(cache, this.blocks.length, numHeads, headDimension, contextLength);
+
+    return Tensor.noGrad(() => {
+      const position = Tensor.embedding(
+        this.positionEmbedding,
+        Int32Array.of(cache.length),
+        [1, 1],
+      );
+      let hidden = Tensor.embedding(this.tokenEmbedding, Int32Array.of(tokenId), [1, 1]).add(position);
+      const staged: { key: Float32Array; value: Float32Array }[] = [];
+
+      for (let layer = 0; layer < this.blocks.length; layer += 1) {
+        const block = this.blocks[layer]!;
+        const cached = cache.layers[layer]!;
+        const normalized = layerNorm(hidden, block.attentionNorm, layerNormEpsilon);
+        const qkv = linear(normalized, block.qkv);
+        const query = qkv.sliceLastDim(0, dModel)
+          .reshape([1, 1, numHeads, headDimension])
+          .permute([0, 2, 1, 3]);
+        const currentKey = qkv.sliceLastDim(dModel, dModel * 2)
+          .reshape([1, 1, numHeads, headDimension])
+          .permute([0, 2, 3, 1]);
+        const currentValue = qkv.sliceLastDim(dModel * 2, dModel * 3)
+          .reshape([1, 1, numHeads, headDimension])
+          .permute([0, 2, 1, 3]);
+        const keyValues = appendKey(cached.key, currentKey.data, numHeads, headDimension, cache.length);
+        const valueValues = appendValue(cached.value, currentValue.data, numHeads, headDimension, cache.length);
+        const key = new Tensor(keyValues, [1, numHeads, headDimension, cache.length + 1]);
+        const value = new Tensor(valueValues, [1, numHeads, cache.length + 1, headDimension]);
+        const scores = query.matmul(key).mul(1 / Math.sqrt(headDimension));
+        const weights = scores.softmax();
+        const attended = weights.matmul(value)
+          .permute([0, 2, 1, 3])
+          .reshape([1, 1, dModel]);
+        hidden = hidden.add(linear(attended, block.attentionOutput));
+
+        const feedForwardInput = layerNorm(hidden, block.feedForwardNorm, layerNormEpsilon);
+        const feedForward = linear(feedForwardInput, block.feedForwardIn).gelu();
+        hidden = hidden.add(linear(feedForward, block.feedForwardOut));
+        staged.push({ key: keyValues, value: valueValues });
+      }
+
+      const normalizedOutput = layerNorm(hidden, this.finalNorm, layerNormEpsilon);
+      const logits = normalizedOutput.matmul(this.tokenEmbedding.transpose());
+      for (let index = 0; index < staged.length; index += 1) {
+        cache.layers[index]!.key = staged[index]!.key;
+        cache.layers[index]!.value = staged[index]!.value;
+      }
+      cache.length += 1;
+      return logits;
+    });
+  }
+
+  /** Runs one asynchronous-backend inference token and appends K/V state after success. */
+  async forwardTokenWithCacheAsync(
+    tokenId: number,
+    cache: TransformerKVCache,
+    backend: AsyncMathBackend,
+  ): Promise<Tensor> {
+    if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= this.config.vocabSize) {
+      throw new RangeError(`Token ID ${tokenId} is outside vocabulary range [0, ${this.config.vocabSize})`);
+    }
+
+    const { dModel, numHeads, layerNormEpsilon, contextLength } = this.config;
+    const headDimension = dModel / numHeads;
+    if (!this.kvCaches.has(cache)) {
+      throw new Error('KV cache was not created by this Transformer');
+    }
+    if (this.activeKVCacheUpdates.has(cache)) {
+      throw new Error('Concurrent updates to the same Transformer KV cache are not supported');
+    }
+    validateKVCache(cache, this.blocks.length, numHeads, headDimension, contextLength);
+    this.activeKVCacheUpdates.add(cache);
+
+    try {
+    const position = Tensor.embedding(this.positionEmbedding, Int32Array.of(cache.length), [1, 1]).detach();
+    let hidden = Tensor.embedding(this.tokenEmbedding, Int32Array.of(tokenId), [1, 1]).detach().add(position);
+    const staged: { key: Float32Array; value: Float32Array }[] = [];
+
+    for (let layer = 0; layer < this.blocks.length; layer += 1) {
+      const block = this.blocks[layer]!;
+      const cached = cache.layers[layer]!;
+      const normalized = await hidden.layerNormAsync(
+        block.attentionNorm.gamma, block.attentionNorm.beta, backend, layerNormEpsilon, false,
+      );
+      const qkv = await linearAsync(normalized, block.qkv, backend, false);
+      const query = qkv.sliceLastDim(0, dModel)
+        .reshape([1, 1, numHeads, headDimension])
+        .permute([0, 2, 1, 3]);
+      const currentKey = qkv.sliceLastDim(dModel, dModel * 2)
+        .reshape([1, 1, numHeads, headDimension])
+        .permute([0, 2, 3, 1]);
+      const currentValue = qkv.sliceLastDim(dModel * 2, dModel * 3)
+        .reshape([1, 1, numHeads, headDimension])
+        .permute([0, 2, 1, 3]);
+      const keyValues = appendKey(cached.key, currentKey.data, numHeads, headDimension, cache.length);
+      const valueValues = appendValue(cached.value, currentValue.data, numHeads, headDimension, cache.length);
+      const key = new Tensor(keyValues, [1, numHeads, headDimension, cache.length + 1]);
+      const value = new Tensor(valueValues, [1, numHeads, cache.length + 1, headDimension]);
+      const scores = (await query.matmulAsync(key, backend, false)).mul(1 / Math.sqrt(headDimension));
+      const weights = await scores.softmaxAsync(backend, false);
+      const attended = (await weights.matmulAsync(value, backend, false))
+        .permute([0, 2, 1, 3])
+        .reshape([1, 1, dModel]);
+      hidden = hidden.add(await linearAsync(attended, block.attentionOutput, backend, false));
+
+      const feedForwardInput = await hidden.layerNormAsync(
+        block.feedForwardNorm.gamma, block.feedForwardNorm.beta, backend, layerNormEpsilon, false,
+      );
+      const feedForward = await (await linearAsync(feedForwardInput, block.feedForwardIn, backend, false))
+        .geluAsync(backend, false);
+      hidden = hidden.add(await linearAsync(feedForward, block.feedForwardOut, backend, false));
+      staged.push({ key: keyValues, value: valueValues });
+    }
+
+    const normalizedOutput = await hidden.layerNormAsync(
+      this.finalNorm.gamma, this.finalNorm.beta, backend, layerNormEpsilon, false,
+    );
+    const logits = await normalizedOutput.matmulAsync(this.tokenEmbedding.transpose(), backend, false);
+
+    for (let index = 0; index < staged.length; index += 1) {
+      cache.layers[index]!.key = staged[index]!.key;
+      cache.layers[index]!.value = staged[index]!.value;
+    }
+    cache.length += 1;
+    return logits;
+    } finally {
+      this.activeKVCacheUpdates.delete(cache);
+    }
   }
 
   zeroGrad(): void {

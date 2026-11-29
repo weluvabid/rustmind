@@ -65,6 +65,129 @@ export class Generator {
     };
   }
 
+  generateCached(prompt: string, options: GenerationOptions): GenerationResult {
+    this.validateOptions(options);
+    const promptTokens = this.createPromptTokens(prompt);
+    const generated: number[] = [];
+    const context = Array.from(promptTokens).slice(-this.model.config.contextLength);
+    const cache = this.model.createKVCache();
+
+    if (options.maxNewTokens > 0) {
+      let logits: Float32Array | undefined;
+      for (const token of context) {
+        logits = this.model.forwardTokenWithCache(token, cache).data;
+      }
+
+      const random = new Random(options.seed ?? 0x47454e45);
+      for (let step = 0; step < options.maxNewTokens; step += 1) {
+        const next = sampleNextToken(
+          logits!.subarray(logits!.length - this.model.config.vocabSize),
+          random,
+          options,
+        );
+        generated.push(next);
+
+        if (options.stopAtEos !== false && next === SPECIAL_TOKENS.eos) {
+          break;
+        }
+
+        if (step + 1 < options.maxNewTokens) {
+          context.push(next);
+          if (context.length > this.model.config.contextLength) {
+            context.shift();
+            const rebuilt = this.model.createKVCache();
+            for (const token of context) {
+              logits = this.model.forwardTokenWithCache(token, rebuilt).data;
+            }
+            cache.length = rebuilt.length;
+            for (let layer = 0; layer < cache.layers.length; layer += 1) {
+              cache.layers[layer]!.key = rebuilt.layers[layer]!.key;
+              cache.layers[layer]!.value = rebuilt.layers[layer]!.value;
+            }
+          } else {
+            logits = this.model.forwardTokenWithCache(next, cache).data;
+          }
+        }
+      }
+    }
+
+    const tokenIds = Int32Array.from([...promptTokens, ...generated]);
+    return {
+      tokenIds,
+      text: this.tokenizer.decode(tokenIds),
+      generatedTokens: generated.length,
+    };
+  }
+
+  async generateWebGPUCached(
+    prompt: string,
+    options: GenerationOptions,
+    backend: AsyncMathBackend,
+  ): Promise<GenerationResult> {
+    this.validateOptions(options);
+    const promptTokens = this.createPromptTokens(prompt);
+    const generated: number[] = [];
+    const context = Array.from(promptTokens).slice(-this.model.config.contextLength);
+    const cache = this.model.createKVCache();
+
+    if (options.maxNewTokens > 0) {
+      let logits: Float32Array | undefined;
+      for (const token of context) {
+        logits = (await this.model.forwardTokenWithCacheAsync(token, cache, backend)).data;
+      }
+
+      const random = new Random(options.seed ?? 0x47454e45);
+      for (let step = 0; step < options.maxNewTokens; step += 1) {
+        const next = sampleNextToken(
+          logits!.subarray(logits!.length - this.model.config.vocabSize),
+          random,
+          options,
+        );
+        generated.push(next);
+
+        if (options.stopAtEos !== false && next === SPECIAL_TOKENS.eos) {
+          break;
+        }
+
+        if (step + 1 < options.maxNewTokens) {
+          context.push(next);
+          if (context.length > this.model.config.contextLength) {
+            context.shift();
+            const rebuilt = this.model.createKVCache();
+            for (const token of context) {
+              logits = (await this.model.forwardTokenWithCacheAsync(token, rebuilt, backend)).data;
+            }
+            cache.length = rebuilt.length;
+            for (let layer = 0; layer < cache.layers.length; layer += 1) {
+              cache.layers[layer]!.key = rebuilt.layers[layer]!.key;
+              cache.layers[layer]!.value = rebuilt.layers[layer]!.value;
+            }
+          } else {
+            logits = (await this.model.forwardTokenWithCacheAsync(next, cache, backend)).data;
+          }
+        }
+      }
+    }
+
+    const tokenIds = Int32Array.from([...promptTokens, ...generated]);
+    return {
+      tokenIds,
+      text: this.tokenizer.decode(tokenIds),
+      generatedTokens: generated.length,
+    };
+  }
+
+  private validateOptions(options: GenerationOptions): void {
+    if (!Number.isSafeInteger(options.maxNewTokens) || options.maxNewTokens < 0) {
+      throw new RangeError('maxNewTokens must be a non-negative safe integer');
+    }
+  }
+
+  private createPromptTokens(prompt: string): Int32Array {
+    const promptBytes = this.tokenizer.encode(prompt, false);
+    return Int32Array.from([SPECIAL_TOKENS.bos, ...promptBytes]);
+  }
+
   async generateWebGPU(
     prompt: string,
     options: GenerationOptions,

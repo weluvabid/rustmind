@@ -188,6 +188,24 @@ test('Transformer and Trainer can run the asynchronous backend path end to end',
   }, backend);
   assert.equal(generated.generatedTokens, 3);
   assert.ok(generated.text.startsWith('A Future'));
+
+  const generationOptions = {
+    maxNewTokens: 5,
+    temperature: 0,
+    stopAtEos: false,
+    seed: 20261129,
+  };
+  const referenceGeneration = await generator.generateWebGPU(
+    'A Future longer than context',
+    generationOptions,
+    backend,
+  );
+  const cachedGeneration = await generator.generateWebGPUCached(
+    'A Future longer than context',
+    generationOptions,
+    backend,
+  );
+  assert.deepEqual(cachedGeneration.tokenIds, referenceGeneration.tokenIds);
 });
 
 test('asynchronous LayerNorm, softmax and GELU vector-Jacobian products match CPU reference', async () => {

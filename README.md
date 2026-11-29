@@ -33,7 +33,7 @@ The model starts with seeded random parameters and learns through next-token pre
 - **Transformer:** Token and position embeddings, causal multi-head attention, feed-forward blocks, GELU, residual connections and tied embeddings.
 - **Training:** Deterministic batches, next-token cross-entropy, gradient clipping, AdamW and learning-rate scheduling.
 - **WebGPU:** Tiled and batched matrix multiplication, softmax, GELU, LayerNorm and AdamW WGSL kernels.
-- **Inference:** CPU and asynchronous WebGPU autoregressive generation with temperature and top-k sampling.
+- **Inference:** CPU and asynchronous WebGPU autoregressive generation with temperature, top-k sampling, and incremental per-layer KV caching.
 - **Persistence:** Versioned binary checkpoints and IndexedDB storage.
 - **Evaluation:** Validation loss/perplexity and normalized phrase coverage for held-out questions, with phrase-boundary matching and macro/micro aggregation.
 

@@ -258,3 +258,55 @@ test('checkpoint resume reproduces uninterrupted training exactly', async () => 
     );
   }
 });
+
+
+test('incremental KV cache logits match full-context reference at every position', () => {
+  const model = new Transformer({ ...tinyConfig, contextLength: 8 }, 2026);
+  const tokens = Int32Array.of(256, 82, 117, 115, 116, 32, 97, 115);
+  const cache = model.createKVCache();
+
+  for (let position = 0; position < tokens.length; position += 1) {
+    const cachedLogits = model.forwardTokenWithCache(tokens[position]!, cache);
+    const prefix = tokens.slice(0, position + 1);
+    const reference = model.forward(prefix, {
+      batchSize: 1,
+      sequenceLength: prefix.length,
+      trackGradients: false,
+    });
+    const vocabularySize = tinyConfig.vocabSize;
+    const offset = (prefix.length - 1) * vocabularySize;
+
+    assert.equal(cache.length, position + 1);
+    for (let vocabulary = 0; vocabulary < vocabularySize; vocabulary += 1) {
+      const difference = Math.abs(
+        cachedLogits.data[vocabulary]! - reference.data[offset + vocabulary]!,
+      );
+      assert.ok(
+        difference <= 2e-5,
+        `position=${position}, vocabulary=${vocabulary}, difference=${difference}`,
+      );
+    }
+  }
+
+  assert.throws(() => model.forwardTokenWithCache(97, cache), /Invalid or full Transformer KV cache/);
+  assert.equal(cache.length, tokens.length);
+});
+
+test('cached generation matches reference generation across context-window rollover', () => {
+  const model = new Transformer({ ...tinyConfig, contextLength: 8 }, 20261129);
+  const generator = new Generator(model);
+  const options = {
+    maxNewTokens: 6,
+    temperature: 0,
+    stopAtEos: false,
+    seed: 73,
+  };
+  const prompt = 'A prompt longer than the context window';
+
+  const reference = generator.generate(prompt, options);
+  const cached = generator.generateCached(prompt, options);
+
+  assert.deepEqual(cached.tokenIds, reference.tokenIds);
+  assert.equal(cached.generatedTokens, reference.generatedTokens);
+  assert.equal(cached.text, reference.text);
+});

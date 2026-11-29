@@ -11,7 +11,7 @@ export { parseCorpusJsonl, parseEvaluationJsonl, createDatasetFromJsonl } from '
 export type { CorpusDocument, EvaluationQuestion } from './dataset/corpus.js';
 export type { DatasetMetadata, TrainingBatch } from './dataset/token-dataset.js';
 export { Transformer } from './nn/transformer.js';
-export type { ForwardOptions } from './nn/transformer.js';
+export type { ForwardOptions, TransformerKVCache } from './nn/transformer.js';
 export { countParameters } from './nn/parameter.js';
 export type { NamedParameter } from './nn/parameter.js';
 export { AdamW } from './optim/adamw.js';

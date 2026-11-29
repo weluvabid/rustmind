@@ -4,6 +4,7 @@ import { Tensor } from '../src/tensor/tensor.js';
 import { Transformer } from '../src/nn/transformer.js';
 import { TokenDataset } from '../src/dataset/token-dataset.js';
 import { Trainer } from '../src/training/trainer.js';
+import { Generator } from '../src/inference/generator.js';
 
 function percentile(values: readonly number[], quantile: number): number {
   const sorted = [...values].sort((left, right) => left - right);
@@ -52,6 +53,40 @@ async function main(): Promise<void> {
   const result = trainer.trainBatch(dataset.sampleBatch(2, 32, random));
   const trainingMilliseconds = performance.now() - trainingStart;
 
+  const generator = new Generator(model);
+  const generationPrompt = 'Rust futures and Poll';
+  const generationOptions = {
+    maxNewTokens: 32,
+    temperature: 0,
+    stopAtEos: false,
+    seed: 20261129,
+  };
+  const referenceWarmup = generator.generate(generationPrompt, generationOptions);
+  const cachedWarmup = generator.generateCached(generationPrompt, generationOptions);
+
+  if (referenceWarmup.text !== cachedWarmup.text) {
+    throw new Error('Cached inference diverged from the uncached reference during benchmark warm-up');
+  }
+
+  const referenceGenerationSamples: number[] = [];
+  const cachedGenerationSamples: number[] = [];
+  for (let index = 0; index < 3; index += 1) {
+    let start = performance.now();
+    const reference = generator.generate(generationPrompt, generationOptions);
+    referenceGenerationSamples.push(performance.now() - start);
+
+    start = performance.now();
+    const cached = generator.generateCached(generationPrompt, generationOptions);
+    cachedGenerationSamples.push(performance.now() - start);
+
+    if (reference.text !== cached.text) {
+      throw new Error(`Cached inference diverged from reference on sample ${index}`);
+    }
+  }
+
+  const referenceGenerationMilliseconds = percentile(referenceGenerationSamples, 0.5);
+  const cachedGenerationMilliseconds = percentile(cachedGenerationSamples, 0.5);
+
   const report = {
     runtime: process.version,
     platform: process.platform,
@@ -72,6 +107,16 @@ async function main(): Promise<void> {
       gradientNorm: result.gradientNorm,
       milliseconds: trainingMilliseconds,
       tokensPerSecond: (2 * 32) / (trainingMilliseconds / 1000),
+    },
+    inference: {
+      promptTokens: new TextEncoder().encode(generationPrompt).length + 1,
+      generatedTokens: generationOptions.maxNewTokens,
+      samples: referenceGenerationSamples.length,
+      referenceMedianMilliseconds: referenceGenerationMilliseconds,
+      cachedMedianMilliseconds: cachedGenerationMilliseconds,
+      speedup: referenceGenerationMilliseconds / cachedGenerationMilliseconds,
+      referenceTokensPerSecond: generationOptions.maxNewTokens / (referenceGenerationMilliseconds / 1000),
+      cachedTokensPerSecond: generationOptions.maxNewTokens / (cachedGenerationMilliseconds / 1000),
     },
   };
 

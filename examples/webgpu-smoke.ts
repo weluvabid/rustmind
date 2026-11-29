@@ -4,6 +4,7 @@ import { AdamW } from '../src/optim/adamw.js';
 import { Transformer } from '../src/nn/transformer.js';
 import { TokenDataset } from '../src/dataset/token-dataset.js';
 import { Trainer } from '../src/training/trainer.js';
+import { Generator } from '../src/inference/generator.js';
 
 export interface WebGPUSmokeReport {
   readonly status: 'passed';
@@ -315,6 +316,33 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       throw new Error('GPU training produced a non-finite loss or gradient norm');
     }
     checks.push('Transformer CPU/GPU forward parity and one GPU training step');
+
+    // Exercise incremental GPU inference, including cache rebuild when the
+    // sliding context window advances. The uncached WebGPU generator is the
+    // reference implementation for token-for-token parity.
+    const generator = new Generator(model);
+    const generationOptions = {
+      maxNewTokens: 4,
+      temperature: 0,
+      stopAtEos: false,
+      seed: 20261129,
+    };
+    const referenceGeneration = await timed(
+      timings,
+      'transformerWebGPUGenerationReference',
+      () => generator.generateWebGPU('Rust async', generationOptions, backend),
+    );
+    const cachedGeneration = await timed(
+      timings,
+      'transformerWebGPUGenerationCached',
+      () => generator.generateWebGPUCached('Rust async', generationOptions, backend),
+    );
+
+    if (referenceGeneration.tokenIds.length !== cachedGeneration.tokenIds.length
+      || referenceGeneration.tokenIds.some((token, index) => token !== cachedGeneration.tokenIds[index])) {
+      throw new Error('Cached WebGPU generation diverged from the uncached reference');
+    }
+    checks.push('incremental WebGPU KV-cache generation parity across context rollover');
 
     if (backend.bufferPool.leasedCount !== 0) {
       throw new Error(`GPU buffer leak: ${backend.bufferPool.leasedCount} buffers remain leased`);
