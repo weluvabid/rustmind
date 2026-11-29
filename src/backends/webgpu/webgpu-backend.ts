@@ -1,6 +1,8 @@
 import type { AdamWBackend } from '../../optim/adamw.js';
 import type { AsyncMathBackend } from '../../tensor/tensor.js';
 import { GpuBufferPool } from './buffer-pool.js';
+import { GpuTensor } from './gpu-tensor.js';
+import { WebGPUCommandBatch } from './command-batch.js';
 import {
   ADAMW_SHADER,
   GELU_SHADER,
@@ -62,6 +64,8 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
   readonly device: GPUDevice;
   readonly bufferPool: GpuBufferPool;
   private readonly pipelines = new Map<string, Promise<GPUComputePipeline>>();
+  private readonly gpuTensors = new Set<GpuTensor>();
+  private readonly commandBatches = new Set<WebGPUCommandBatch>();
   private pipelineCreationQueue: Promise<void> = Promise.resolve();
   private lost = false;
   private disposed = false;
@@ -122,6 +126,100 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     });
 
     return backend;
+  }
+
+  /**
+   * Uploads a tensor once and keeps its storage buffer resident on this device.
+   * No readback occurs until readGpuTensor is explicitly called.
+   */
+  createGpuTensor(data: Float32Array, shape: readonly number[], label = 'persistent-gpu-tensor'): GpuTensor {
+    this.assertUsable();
+    let size = 1;
+    if (shape.length === 0) throw new RangeError('GPU tensor shape cannot be empty');
+    for (const dimension of shape) {
+      if (!Number.isSafeInteger(dimension) || dimension <= 0) {
+        throw new RangeError('GPU tensor dimensions must be positive safe integers');
+      }
+      size *= dimension;
+      if (!Number.isSafeInteger(size) || size * Float32Array.BYTES_PER_ELEMENT > this.device.limits.maxBufferSize) {
+        throw new RangeError('GPU tensor shape exceeds the device buffer limit');
+      }
+    }
+    if (data.length !== size) throw new RangeError('GPU tensor data length does not match its shape');
+    assertFiniteArray(data, 'GPU tensor input');
+    const buffer = this.acquireBuffer(
+      Math.max(4, data.byteLength),
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      label,
+    );
+    try {
+      this.device.queue.writeBuffer(buffer, 0, toBytes(data));
+      let tensor: GpuTensor;
+      tensor = new GpuTensor(buffer, shape, this, async (released) => {
+        await this.device.queue.onSubmittedWorkDone().catch(() => undefined);
+        this.release(released);
+        this.gpuTensors.delete(tensor);
+      });
+      this.gpuTensors.add(tensor);
+      return tensor;
+    } catch (error) {
+      this.release(buffer);
+      throw error;
+    }
+  }
+
+  /**
+   * Creates a command batch. Operations append compute passes to one encoder;
+   * commit submits them once. Inputs and outputs remain GPU-resident.
+   */
+  createCommandBatch(): WebGPUCommandBatch {
+    this.assertUsable();
+    let batch: WebGPUCommandBatch;
+    batch = new WebGPUCommandBatch(
+      this.device,
+      this.bufferPool,
+      this,
+      (name, shader) => this.pipeline(name, shader),
+      async (buffer) => {
+        await this.device.queue.onSubmittedWorkDone().catch(() => undefined);
+        this.release(buffer);
+      },
+      () => this.assertUsable(),
+      (commandBuffer, label) => this.submit(commandBuffer, label),
+      (tensor) => this.gpuTensors.add(tensor),
+      (closedBatch) => this.commandBatches.delete(closedBatch),
+    );
+    this.commandBatches.add(batch);
+    return batch;
+  }
+
+  /** Explicitly crosses the GPU/CPU boundary for a resident tensor. */
+  async readGpuTensor(tensor: GpuTensor): Promise<Float32Array> {
+    this.assertUsable();
+    tensor.retainForBatch(this);
+    const byteLength = tensor.size * Float32Array.BYTES_PER_ELEMENT;
+    let staging: GPUBuffer | undefined;
+    let tensorLeaseReleased = false;
+    try {
+      staging = this.device.createBuffer({
+        size: byteLength,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        label: 'rustmind-explicit-gpu-tensor-readback',
+      });
+      const encoder = this.device.createCommandEncoder({ label: 'rustmind-explicit-readback' });
+      encoder.copyBufferToBuffer(tensor.buffer, 0, staging, 0, byteLength);
+      this.submit(encoder.finish(), 'explicit-readback');
+      tensor.releaseFromBatch();
+      tensorLeaseReleased = true;
+      await staging.mapAsync(GPUMapMode.READ);
+      const result = new Float32Array(staging.getMappedRange().slice(0));
+      assertFiniteArray(result, 'GPU tensor readback');
+      return result;
+    } finally {
+      if (!tensorLeaseReleased) tensor.releaseFromBatch();
+      if (staging?.mapState === 'mapped') staging.unmap();
+      staging?.destroy();
+    }
   }
 
   async matmul(
@@ -426,6 +524,8 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
         await new Promise<void>((resolve) => this.pipelineWaiters.push(resolve));
       }
 
+      await Promise.all([...this.commandBatches].map((batch) => batch.dispose()));
+      await Promise.all([...this.gpuTensors].map((tensor) => tensor.dispose()));
       await this.bufferPool.dispose();
       await this.device.queue.onSubmittedWorkDone().catch(() => undefined);
       this.device.destroy();

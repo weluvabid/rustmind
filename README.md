@@ -118,3 +118,35 @@ examples/         CPU/WebGPU training examples and GPU smoke page
 ## License
 
 A license has not been selected yet.
+
+
+## GPU-resident execution
+
+`WebGPUBackend` exposes an explicit GPU-resident API alongside the existing
+`AsyncMathBackend` methods. The existing tensor/autograd path remains unchanged
+and continues to use CPU-visible `Float32Array` values.
+
+```ts
+const backend = await WebGPUBackend.create();
+
+const left = backend.createGpuTensor(new Float32Array([1, 2, 3, 4, 5, 6]), [2, 3]);
+const right = backend.createGpuTensor(new Float32Array([1, 2, 3, 4, 5, 6]), [3, 2]);
+
+const batch = backend.createCommandBatch();
+const product = await batch.matmul(left, right);
+const activated = await batch.gelu(product);
+batch.commit();
+
+const values = await backend.readGpuTensor(activated);
+
+// GPU tensors own pooled device buffers. Dispose them when no longer needed.
+await Promise.all([activated.dispose(), product.dispose(), left.dispose(), right.dispose()]);
+await backend.dispose();
+```
+
+A command batch records dependent operations into one command encoder and
+submits once at `commit()`. Inputs and outputs remain on the device; no
+operation performs an implicit readback. `readGpuTensor()` is an explicit
+synchronization/readback boundary. GPU tensors are backend-affine and must not
+be used with another backend. Disposing the backend aborts open batches and
+releases outstanding GPU tensors.

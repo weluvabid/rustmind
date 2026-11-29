@@ -355,6 +355,46 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     }
     checks.push('incremental WebGPU KV-cache parity across context rollover');
 
+    // GPU-resident execution foundation: upload once, encode dependent operations
+    // into one command buffer, and read back only the final result.
+    const residentA = backend.createGpuTensor(
+      new Float32Array([1, 2, 3, 4, 5, 6]),
+      [2, 3],
+      'smoke-resident-a',
+    );
+    const residentB = backend.createGpuTensor(
+      new Float32Array([1, 2, 3, 4, 5, 6]),
+      [3, 2],
+      'smoke-resident-b',
+    );
+    let residentProduct: import('../src/backends/webgpu/gpu-tensor.js').GpuTensor | undefined;
+    let residentOutput: import('../src/backends/webgpu/gpu-tensor.js').GpuTensor | undefined;
+    try {
+      const commandBatch = backend.createCommandBatch();
+      try {
+        residentProduct = await commandBatch.matmul(residentA, residentB);
+        residentOutput = await commandBatch.gelu(residentProduct);
+        commandBatch.commit('resident-matmul-gelu-smoke');
+      } catch (error) {
+        await commandBatch.dispose();
+        throw error;
+      }
+      const actual = await backend.readGpuTensor(residentOutput);
+      const expected = new Float32Array([22, 28, 49, 64]).map((value) => {
+        const inner = 0.7978845608 * (value + 0.044715 * value * value * value);
+        return 0.5 * value * (1 + Math.tanh(inner));
+      });
+      assertClose(actual, expected, 1e-4, 'GPU-resident batched matmul/GELU');
+    } finally {
+      await Promise.all([
+        residentOutput?.dispose(),
+        residentProduct?.dispose(),
+        residentA.dispose(),
+        residentB.dispose(),
+      ]);
+    }
+    checks.push('GPU-resident tensors and single-submit dependent command batch');
+
     if (backend.bufferPool.leasedCount !== 0) {
       throw new Error(`GPU buffer leak: ${backend.bufferPool.leasedCount} buffers remain leased`);
     }
