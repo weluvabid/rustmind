@@ -6,6 +6,7 @@ import { TokenDataset } from '../src/dataset/token-dataset.js';
 import { Trainer } from '../src/training/trainer.js';
 import { Generator } from '../src/inference/generator.js';
 import { WebGPUResidentDecoder } from '../src/inference/webgpu-resident.js';
+import { GpuAutogradGraph } from '../src/backends/webgpu/autograd.js';
 
 export interface WebGPUSmokeReport {
   readonly status: 'passed';
@@ -481,6 +482,51 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       ]);
     }
     checks.push('GPU-resident tensors and single-submit dependent command batch');
+
+    // P9 device-resident reverse-mode graph. The entire forward and backward
+    // graph is submitted once; only the scalar objective and final parameter
+    // gradients are read back for comparison with the CPU reference.
+    const graph = new GpuAutogradGraph(backend);
+    try {
+      const xValues = Float32Array.of(0.2, -0.4, 0.7, 1.1, -0.3, 0.5);
+      const weightValues = Float32Array.of(0.3, 0.8, -0.2, 0.5, 0.9, -0.6);
+      const gammaValues = Float32Array.of(1.1, 0.9);
+      const betaValues = Float32Array.of(0.05, -0.1);
+      const gpuX = await graph.upload(xValues, [2, 3], true, 'p9-autograd-input');
+      const gpuWeight = await graph.upload(weightValues, [3, 2], true, 'p9-autograd-weight');
+      const gpuGamma = await graph.upload(gammaValues, [2], true, 'p9-autograd-gamma');
+      const gpuBeta = await graph.upload(betaValues, [2], true, 'p9-autograd-beta');
+      const projected = await graph.matmul(gpuX, gpuWeight);
+      const activated = await graph.gelu(projected);
+      const normalized = await graph.layerNorm(activated, gpuGamma, gpuBeta);
+      const squared = await graph.multiply(normalized, normalized);
+      const loss = await graph.sum(squared);
+      await graph.backward(loss);
+      graph.commit('p9-device-autograd-forward-backward');
+
+      const gpuLoss = await graph.read(loss);
+      const gpuXGradient = await graph.readGradient(gpuX);
+      const gpuWeightGradient = await graph.readGradient(gpuWeight);
+      const gpuGammaGradient = await graph.readGradient(gpuGamma);
+      const gpuBetaGradient = await graph.readGradient(gpuBeta);
+
+      const cpuX = new Tensor(xValues.slice(), [2, 3], { requiresGrad: true });
+      const cpuWeight = new Tensor(weightValues.slice(), [3, 2], { requiresGrad: true });
+      const cpuGamma = new Tensor(gammaValues.slice(), [2], { requiresGrad: true });
+      const cpuBeta = new Tensor(betaValues.slice(), [2], { requiresGrad: true });
+      const cpuNormalized = cpuX.matmul(cpuWeight).gelu().layerNorm(cpuGamma, cpuBeta);
+      const cpuLoss = cpuNormalized.mul(cpuNormalized).sum();
+      cpuLoss.backward();
+
+      assertClose(gpuLoss, cpuLoss.data, 3e-4, 'P9 GPU autograd loss');
+      assertClose(gpuXGradient, cpuX.grad!, 5e-4, 'P9 GPU input gradient');
+      assertClose(gpuWeightGradient, cpuWeight.grad!, 5e-4, 'P9 GPU weight gradient');
+      assertClose(gpuGammaGradient, cpuGamma.grad!, 5e-4, 'P9 GPU LayerNorm gamma gradient');
+      assertClose(gpuBetaGradient, cpuBeta.grad!, 5e-4, 'P9 GPU LayerNorm beta gradient');
+    } finally {
+      await graph.dispose();
+    }
+    checks.push('GPU-resident reverse-mode autograd: matmul, GELU, LayerNorm, gradient accumulation and scalar loss');
 
     if (backend.bufferPool.leasedCount !== 0) {
       throw new Error(`GPU buffer leak: ${backend.bufferPool.leasedCount} buffers remain leased`);

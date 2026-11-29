@@ -39,3 +39,6 @@ export { auditCorpusSplits } from './evaluation/corpus-audit.js';
 export type { CorpusAuditReport, CorpusSplitOverlap, CorpusSplitSummary } from './evaluation/corpus-audit.js';
 export { evaluateQuestionSet } from './evaluation/question-set.js';
 export type { EvaluatedQuestion, GeneratedAnswer, QuestionSetEvaluation } from './evaluation/question-set.js';
+
+export { GpuAutogradGraph, GpuValue } from './backends/webgpu/autograd.js';
+export type { GpuAutogradBackend } from './backends/webgpu/autograd.js';

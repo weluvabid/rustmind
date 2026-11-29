@@ -203,6 +203,7 @@ function modelMetadata(config: ModelConfig, model: Transformer) {
 async function profileLatencyByPosition(
   id: string, model: Transformer, prompt: string, generatedTokens: number,
   backend: WebGPUBackend, collector: EventCollector,
+  warmups = WARMUPS, samples = SAMPLES,
 ) {
   const promptIds = Int32Array.from([256, ...new TextEncoder().encode(prompt)]);
   const referenceBackend = new ProfiledBackend(backend);
@@ -214,6 +215,7 @@ async function profileLatencyByPosition(
     const generated: number[] = [];
     const durations: number[] = [];
     const decisions: { token: number; top: ReturnType<typeof topLogits> }[] = [];
+    const logitsByPosition: Float32Array[] = [];
     for (let position = 0; position < generatedTokens; position += 1) {
       const context = [...promptIds, ...generated].slice(-model.config.contextLength);
       const input = Int32Array.from(context);
@@ -224,9 +226,10 @@ async function profileLatencyByPosition(
       const vector = logits.data.subarray(offset, offset + model.config.vocabSize);
       const token = sampleNextToken(vector, random, { temperature: 0 });
       decisions.push({ token, top: topLogits(vector) });
+      logitsByPosition.push(vector.slice());
       generated.push(token);
     }
-    return { generated, durations, decisions };
+    return { generated, durations, decisions, logits: logitsByPosition };
   };
   const runCached = async () => {
     collector.setPhase(`${id}:position-cached`);
@@ -234,6 +237,7 @@ async function profileLatencyByPosition(
     const generated: number[] = [];
     const durations: number[] = [];
     const decisions: { token: number; top: ReturnType<typeof topLogits> }[] = [];
+    const logitsByPosition: Float32Array[] = [];
     let resident: WebGPUResidentDecoder | undefined;
     try {
       const started = performance.now();
@@ -244,6 +248,7 @@ async function profileLatencyByPosition(
         const vector = logits.subarray(logits.length - model.config.vocabSize);
         const next = sampleNextToken(vector, random, { temperature: 0 });
         decisions.push({ token: next, top: topLogits(vector) });
+        logitsByPosition.push(vector.slice());
         generated.push(next);
         if (position + 1 < generatedTokens) {
           const started = performance.now();
@@ -251,7 +256,7 @@ async function profileLatencyByPosition(
           durations.push(performance.now() - started);
         }
       }
-      return { generated, durations, decisions };
+      return { generated, durations, decisions, logits: logitsByPosition };
     } finally {
       await resident?.dispose();
     }
@@ -267,16 +272,29 @@ async function profileLatencyByPosition(
       referenceTopLogits: ref.top, cachedTopLogits: got.top,
       referenceTopMargin: ref.top.length > 1 ? ref.top[0]!.logit - ref.top[1]!.logit : null,
       cachedTopMargin: got.top.length > 1 ? got.top[0]!.logit - got.top[1]!.logit : null,
+      logitDifference: (() => {
+        const referenceVector = reference.logits[position]!;
+        const cachedVector = cached.logits[position]!;
+        let maxAbsolute = 0;
+        let maxIndex = -1;
+        let sumSquared = 0;
+        for (let index = 0; index < referenceVector.length; index += 1) {
+          const difference = Math.abs(referenceVector[index]! - cachedVector[index]!);
+          sumSquared += difference * difference;
+          if (difference > maxAbsolute) { maxAbsolute = difference; maxIndex = index; }
+        }
+        return { maxAbsolute, maxIndex, rootMeanSquare: Math.sqrt(sumSquared / referenceVector.length) };
+      })(),
       promptLength: promptIds.length, cacheLengthAtDecision: promptIds.length + position, seed: SEED,
     }));
   };
-  for (let index = 0; index < WARMUPS; index += 1) {
+  for (let index = 0; index < warmups; index += 1) {
     const reference = await runReference();
     const cached = await runCached();
     mismatch(reference, cached, `warmup-${index}`);
   }
   collector.reset(); referenceBackend.reset();
-  for (let index = 0; index < SAMPLES; index += 1) {
+  for (let index = 0; index < samples; index += 1) {
     let reference: Awaited<ReturnType<typeof runReference>>;
     let cached: Awaited<ReturnType<typeof runCached>>;
     if (index % 2 === 0) { reference = await runReference(); cached = await runCached(); }
@@ -288,7 +306,7 @@ async function profileLatencyByPosition(
     mismatch(reference, cached, index);
   }
   return {
-    samplesPerPosition: SAMPLES,
+    samplesPerPosition: samples,
     reference: referenceSamples.map(summarize),
     cached: cachedSamples.map(summarize),
     speedupByPosition: referenceSamples.map((values, index) => summarize(values).medianMilliseconds / summarize(cachedSamples[index]!).medianMilliseconds),
@@ -362,15 +380,34 @@ async function profileInference(
   for (let i = 1; i < WARMUPS; i += 1) { await runReference(); await runCached(); }
   collector.reset(); referenceBackend.reset(); cachedBackend.reset();
   let matched = true;
+  let firstMismatchSample: number | undefined;
   for (let i = 0; i < SAMPLES; i += 1) {
     let reference: Awaited<ReturnType<typeof runReference>>;
     let cached: Awaited<ReturnType<typeof runCached>>;
     if (i % 2 === 0) { reference = await runReference(); cached = await runCached(); }
     else { cached = await runCached(); reference = await runReference(); }
-    matched &&= sameTokens(reference.result.tokenIds, cached.result.tokenIds);
+    const sampleMatched = sameTokens(reference.result.tokenIds, cached.result.tokenIds);
+    if (!sampleMatched && firstMismatchSample === undefined) firstMismatchSample = i;
+    matched &&= sampleMatched;
     referenceTimes.push(reference.elapsed); cachedTimes.push(cached.elapsed);
   }
-  if (!matched) throw new Error(`Generated tokens differ in inference profile ${id}`);
+  if (!matched) {
+    try {
+      // Re-run a single position-by-position comparison immediately. This reports
+      // the first divergent token, top logits and numerical error instead of
+      // discarding the evidence behind the aggregate token mismatch.
+      await profileLatencyByPosition(id, model, prompt, generatedTokens, backend, collector, 0, 1);
+    } catch (diagnosticError) {
+      const diagnostic = diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError);
+      throw new Error(`Generated tokens differ in inference profile ${id}; measuredSample=${firstMismatchSample}; ${diagnostic}`);
+    }
+    throw new Error(JSON.stringify({
+      kind: 'kv-cache-token-mismatch-not-reproduced', profile: id,
+      measuredSample: firstMismatchSample,
+      message: 'The measured full-generation mismatch did not reproduce in the immediate position-by-position diagnostic run.',
+      promptTokens, generatedTokens, seed: SEED,
+    }));
+  }
 
   const promptIds = Int32Array.from([256, ...new TextEncoder().encode(prompt)]);
   const prefillBackend = new ProfiledBackend(backend);

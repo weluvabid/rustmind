@@ -2,19 +2,27 @@ import { GpuBufferPool } from './buffer-pool.js';
 import { GpuTensor } from './gpu-tensor.js';
 import {
   ADD_SHADER,
+  BROADCAST_SCALAR_SHADER,
   BIAS_ADD_SHADER,
   EMBEDDING_SHADER,
   EMBEDDING_SEQUENCE_SHADER,
   GELU_SHADER,
+  GELU_BACKWARD_SHADER,
   KV_APPEND_SHADER,
   KV_PREFILL_SHADER,
   MERGE_HEADS_SHADER,
   LAST_ROW_SHADER,
   CAUSAL_SOFTMAX_SHADER,
   LAYER_NORM_SHADER,
+  LAYER_NORM_BACKWARD_INPUT_SHADER,
+  LAYER_NORM_BACKWARD_PARAMETERS_SHADER,
   MATMUL_SHADER,
+  MULTIPLY_SHADER,
   SCALE_SHADER,
   SOFTMAX_SHADER,
+  SOFTMAX_BACKWARD_SHADER,
+  SUM_SHADER,
+  TRANSPOSE_SHADER,
 } from './shaders.js';
 
 type PipelineProvider = (name: string, shader: string) => Promise<GPUComputePipeline>;
@@ -639,6 +647,235 @@ export class WebGPUCommandBatch {
     pass.dispatchWorkgroups(rows);
     pass.end();
     return output;
+  }
+
+  async multiply(left: GpuTensor, right: GpuTensor): Promise<GpuTensor> {
+    this.assertOpen();
+    this.assertBackendUsable();
+    this.assertTensor(left);
+    this.assertTensor(right);
+    if (left.size !== right.size || left.shape.some((dimension, index) => dimension !== right.shape[index])) {
+      throw new RangeError('GPU multiply requires equal tensor shapes');
+    }
+    const pipeline = await this.getPipeline('multiply', MULTIPLY_SHADER);
+    this.assertOpen();
+    const output = this.allocate(left.shape, 'gpu-multiply-output');
+    const dims = this.uniform(new Uint32Array([left.size, 0, 0, 0]));
+    const bindGroup = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: left.buffer } },
+        { binding: 1, resource: { buffer: right.buffer } },
+        { binding: 2, resource: { buffer: output.buffer } },
+        { binding: 3, resource: { buffer: dims } },
+      ],
+    });
+    const pass = this.encoder.beginComputePass({ label: 'gpu-multiply' });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(left.size / 256));
+    pass.end();
+    return output;
+  }
+
+  async transpose(input: GpuTensor): Promise<GpuTensor> {
+    this.assertOpen();
+    this.assertBackendUsable();
+    this.assertTensor(input);
+    if (input.shape.length !== 2) throw new RangeError('GPU transpose requires a rank-2 tensor');
+    const [rows, columns] = input.shape;
+    const pipeline = await this.getPipeline('transpose', TRANSPOSE_SHADER);
+    this.assertOpen();
+    const output = this.allocate([columns!, rows!], 'gpu-transpose-output');
+    const dims = this.uniform(new Uint32Array([rows!, columns!, 0, 0]));
+    const bindGroup = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: input.buffer } },
+        { binding: 1, resource: { buffer: output.buffer } },
+        { binding: 2, resource: { buffer: dims } },
+      ],
+    });
+    const pass = this.encoder.beginComputePass({ label: 'gpu-transpose' });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(input.size / 256));
+    pass.end();
+    return output;
+  }
+
+  async sum(input: GpuTensor): Promise<GpuTensor> {
+    this.assertOpen();
+    this.assertBackendUsable();
+    this.assertTensor(input);
+    const pipeline = await this.getPipeline('sum', SUM_SHADER);
+    this.assertOpen();
+    const output = this.allocate([1], 'gpu-sum-output');
+    const dims = this.uniform(new Uint32Array([input.size, 0, 0, 0]));
+    const bindGroup = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: input.buffer } },
+        { binding: 1, resource: { buffer: output.buffer } },
+        { binding: 2, resource: { buffer: dims } },
+      ],
+    });
+    const pass = this.encoder.beginComputePass({ label: 'gpu-sum' });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    return output;
+  }
+
+  async broadcastScalar(input: GpuTensor, shape: readonly number[]): Promise<GpuTensor> {
+    this.assertOpen();
+    this.assertBackendUsable();
+    this.assertTensor(input);
+    if (input.size !== 1) throw new RangeError('GPU scalar broadcast requires a single-element input');
+    const size = this.validateShape(shape);
+    const pipeline = await this.getPipeline('broadcastScalar', BROADCAST_SCALAR_SHADER);
+    this.assertOpen();
+    const output = this.allocate(shape, 'gpu-scalar-broadcast-output');
+    const dims = this.uniform(new Uint32Array([size, 0, 0, 0]));
+    const bindGroup = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: input.buffer } },
+        { binding: 1, resource: { buffer: output.buffer } },
+        { binding: 2, resource: { buffer: dims } },
+      ],
+    });
+    const pass = this.encoder.beginComputePass({ label: 'gpu-scalar-broadcast' });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(size / 256));
+    pass.end();
+    return output;
+  }
+
+  async geluBackward(input: GpuTensor, upstream: GpuTensor): Promise<GpuTensor> {
+    this.assertOpen();
+    this.assertBackendUsable();
+    this.assertTensor(input);
+    this.assertTensor(upstream);
+    if (input.size !== upstream.size || input.shape.some((dimension, index) => dimension !== upstream.shape[index])) {
+      throw new RangeError('GPU GELU backward requires equal input and gradient shapes');
+    }
+    const pipeline = await this.getPipeline('geluBackward', GELU_BACKWARD_SHADER);
+    this.assertOpen();
+    const output = this.allocate(input.shape, 'gpu-gelu-backward-output');
+    const dims = this.uniform(new Uint32Array([input.size, 0, 0, 0]));
+    const bindGroup = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: input.buffer } },
+        { binding: 1, resource: { buffer: upstream.buffer } },
+        { binding: 2, resource: { buffer: output.buffer } },
+        { binding: 3, resource: { buffer: dims } },
+      ],
+    });
+    const pass = this.encoder.beginComputePass({ label: 'gpu-gelu-backward' });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(input.size / 256));
+    pass.end();
+    return output;
+  }
+
+  async softmaxBackward(outputValue: GpuTensor, upstream: GpuTensor): Promise<GpuTensor> {
+    this.assertOpen();
+    this.assertBackendUsable();
+    this.assertTensor(outputValue);
+    this.assertTensor(upstream);
+    if (outputValue.shape.length !== 2
+      || outputValue.size !== upstream.size
+      || outputValue.shape.some((dimension, index) => dimension !== upstream.shape[index])) {
+      throw new RangeError('GPU softmax backward requires matching rank-2 tensors');
+    }
+    const [rows, width] = outputValue.shape;
+    const pipeline = await this.getPipeline('softmaxBackward', SOFTMAX_BACKWARD_SHADER);
+    this.assertOpen();
+    const output = this.allocate(outputValue.shape, 'gpu-softmax-backward-output');
+    const dims = this.uniform(new Uint32Array([rows!, width!, 0, 0]));
+    const bindGroup = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: outputValue.buffer } },
+        { binding: 1, resource: { buffer: upstream.buffer } },
+        { binding: 2, resource: { buffer: output.buffer } },
+        { binding: 3, resource: { buffer: dims } },
+      ],
+    });
+    const pass = this.encoder.beginComputePass({ label: 'gpu-softmax-backward' });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(rows!);
+    pass.end();
+    return output;
+  }
+
+  async layerNormBackward(
+    input: GpuTensor,
+    gamma: GpuTensor,
+    upstream: GpuTensor,
+    rows: number,
+    width: number,
+    epsilon = 1e-5,
+  ): Promise<{ input: GpuTensor; gamma: GpuTensor; beta: GpuTensor }> {
+    this.assertOpen();
+    this.assertBackendUsable();
+    this.assertTensor(input);
+    this.assertTensor(gamma);
+    this.assertTensor(upstream);
+    if (!Number.isSafeInteger(rows) || rows <= 0 || !Number.isSafeInteger(width) || width <= 0
+      || input.size !== rows * width || upstream.size !== input.size || gamma.size !== width
+      || !Number.isFinite(epsilon) || epsilon <= 0) {
+      throw new RangeError('Invalid GPU LayerNorm backward dimensions or epsilon');
+    }
+    const inputPipeline = await this.getPipeline('layerNormBackwardInput', LAYER_NORM_BACKWARD_INPUT_SHADER);
+    const parametersPipeline = await this.getPipeline('layerNormBackwardParameters', LAYER_NORM_BACKWARD_PARAMETERS_SHADER);
+    this.assertOpen();
+    const inputGradient = this.allocate(input.shape, 'gpu-layer-norm-input-gradient');
+    const gammaGradient = this.allocate([width], 'gpu-layer-norm-gamma-gradient');
+    const betaGradient = this.allocate([width], 'gpu-layer-norm-beta-gradient');
+    const dimensionBytes = new ArrayBuffer(16);
+    const dimensionView = new DataView(dimensionBytes);
+    dimensionView.setUint32(0, rows, true);
+    dimensionView.setUint32(4, width, true);
+    dimensionView.setFloat32(8, epsilon, true);
+    const dims = this.uniform(new Uint8Array(dimensionBytes));
+    const inputBindGroup = this.device.createBindGroup({
+      layout: inputPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: input.buffer } },
+        { binding: 1, resource: { buffer: gamma.buffer } },
+        { binding: 2, resource: { buffer: upstream.buffer } },
+        { binding: 3, resource: { buffer: inputGradient.buffer } },
+        { binding: 4, resource: { buffer: dims } },
+      ],
+    });
+    const parameterBindGroup = this.device.createBindGroup({
+      layout: parametersPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: input.buffer } },
+        { binding: 1, resource: { buffer: upstream.buffer } },
+        { binding: 2, resource: { buffer: gammaGradient.buffer } },
+        { binding: 3, resource: { buffer: betaGradient.buffer } },
+        { binding: 4, resource: { buffer: dims } },
+      ],
+    });
+    const inputPass = this.encoder.beginComputePass({ label: 'gpu-layer-norm-backward-input' });
+    inputPass.setPipeline(inputPipeline);
+    inputPass.setBindGroup(0, inputBindGroup);
+    inputPass.dispatchWorkgroups(rows);
+    inputPass.end();
+    const parametersPass = this.encoder.beginComputePass({ label: 'gpu-layer-norm-backward-parameters' });
+    parametersPass.setPipeline(parametersPipeline);
+    parametersPass.setBindGroup(0, parameterBindGroup);
+    parametersPass.dispatchWorkgroups(Math.ceil(width / 256));
+    parametersPass.end();
+    return { input: inputGradient, gamma: gammaGradient, beta: betaGradient };
   }
 
   commit(label = 'gpu-command-batch'): void {

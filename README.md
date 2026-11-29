@@ -32,12 +32,12 @@ The model starts with seeded random parameters and learns through next-token pre
 - **Autograd:** Dynamic computation graph, reverse-mode differentiation and gradient accumulation.
 - **Transformer:** Token and position embeddings, causal multi-head attention, feed-forward blocks, GELU, residual connections and tied embeddings.
 - **Training:** Deterministic batches, next-token cross-entropy, gradient clipping, AdamW and learning-rate scheduling.
-- **WebGPU:** Tiled and batched matrix multiplication, softmax, GELU, LayerNorm and AdamW WGSL kernels.
+- **WebGPU:** Tiled and batched matrix multiplication, softmax, GELU, LayerNorm, device-resident inference and a GPU reverse-mode autograd graph for core tensor primitives.
 - **Inference:** CPU and asynchronous WebGPU autoregressive generation with temperature, top-k sampling, and incremental per-layer KV caching.
 - **Persistence:** Versioned binary checkpoints and IndexedDB storage.
 - **Evaluation:** Validation loss/perplexity and normalized phrase coverage for held-out questions, with phrase-boundary matching and macro/micro aggregation.
 
-The WebGPU training path uses GPU matrix multiplication in forward and backward passes, selected forward kernels and packed AdamW updates. Embedding lookup, residual and elementwise graph operations, selected vector-Jacobian products, and cross-entropy execute on the CPU. GPU primitives currently use explicit input uploads and result readback.
+The existing `Trainer` WebGPU path uses the CPU-visible `Tensor` graph: matrix multiplication and selected forward kernels execute on WebGPU, while embeddings, residual/elementwise graph operations, several vector-Jacobian products, cross-entropy and canonical AdamW state remain host-resident. The separate `GpuAutogradGraph` API now records GPU-resident forward and backward operations for matrix multiplication, elementwise add/multiply, scaling, GELU, softmax, LayerNorm and scalar reductions. Transformer-level training integration is the next P9 step.
 
 ## Requirements
 
@@ -122,6 +122,8 @@ A license has not been selected yet.
 
 ## GPU-resident execution
 
+For the full benchmark history and observed CPU/WebGPU results, see [docs/benchmarks.md](docs/benchmarks.md).
+
 `WebGPUBackend` exposes an explicit GPU-resident API alongside the existing
 `AsyncMathBackend` methods. The existing tensor/autograd path remains unchanged
 and continues to use CPU-visible `Float32Array` values.
@@ -147,6 +149,9 @@ await backend.dispose();
 A command batch records dependent operations into one command encoder and
 submits once at `commit()`. Inputs and outputs remain on the device; no
 operation performs an implicit readback. `readGpuTensor()` is an explicit
-synchronization/readback boundary. GPU tensors are backend-affine and must not
+synchronization/readback boundary. `GpuAutogradGraph` builds a reverse-mode graph
+over these resident tensors and encodes its backward operations into the same
+command batch. The browser smoke test compares its loss and gradients against
+the CPU `Tensor` reference. GPU tensors are backend-affine and must not
 be used with another backend. Disposing the backend aborts open batches and
 releases outstanding GPU tensors.
