@@ -1,12 +1,16 @@
 import type { AdamWBackend } from '../../optim/adamw.js';
+import type { GpuAdamWDeviceEntry, GpuAdamWDeviceOptions, GpuTrainingBackend } from './autograd.js';
 import type { AsyncMathBackend } from '../../tensor/tensor.js';
 import { GpuBufferPool } from './buffer-pool.js';
 import { GpuTensor } from './gpu-tensor.js';
 import { WebGPUCommandBatch } from './command-batch.js';
 import {
   ADAMW_APPLY_SHADER,
+  ADAMW_RESIDENT_SHADER,
   ADAMW_SHADER,
   GELU_SHADER,
+  GRADIENT_NORM_PARTIAL_SHADER,
+  GRADIENT_NORM_REDUCE_SHADER,
   LAYER_NORM_SHADER,
   MATMUL_SHADER,
   SOFTMAX_SHADER,
@@ -60,8 +64,8 @@ function toBytes(values: ArrayBufferView): ArrayBuffer {
   ) as ArrayBuffer;
 }
 
-export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
-  /** Transformer parameters, gradients and canonical AdamW state remain host-resident. */
+export class WebGPUBackend implements AsyncMathBackend, AdamWBackend, GpuTrainingBackend {
+  /** Array-backed AdamW calls use host state; Trainer uses the device-tensor API for resident training. */
   readonly optimizerStateLocation = 'host' as const;
   readonly adapter: GPUAdapter;
   readonly device: GPUDevice;
@@ -207,26 +211,37 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     tensor.retainForBatch(this);
     const byteLength = tensor.size * Float32Array.BYTES_PER_ELEMENT;
     let staging: GPUBuffer | undefined;
-    let tensorLeaseReleased = false;
     try {
       staging = this.device.createBuffer({
         size: byteLength,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
         label: 'rustmind-explicit-gpu-tensor-readback',
       });
+      if (this.onProfileEvent !== undefined) {
+        this.emitProfile({ kind: 'buffer-acquire', label: 'explicit-gpu-tensor-readback', durationMilliseconds: 0, bytes: byteLength, reused: false });
+      }
       const encoder = this.device.createCommandEncoder({ label: 'rustmind-explicit-readback' });
       encoder.copyBufferToBuffer(tensor.buffer, 0, staging, 0, byteLength);
+      const copyStarted = this.onProfileEvent === undefined ? 0 : performance.now();
       this.submit(encoder.finish(), 'explicit-readback');
-      tensor.releaseFromBatch();
-      tensorLeaseReleased = true;
+      if (this.onProfileEvent !== undefined) {
+        this.emitProfile({ kind: 'readback-copy', label: 'explicit-gpu-tensor', durationMilliseconds: performance.now() - copyStarted, bytes: byteLength });
+      }
+      const mapStarted = this.onProfileEvent === undefined ? 0 : performance.now();
       await staging.mapAsync(GPUMapMode.READ);
+      if (this.onProfileEvent !== undefined) {
+        this.emitProfile({ kind: 'map-wait', label: 'explicit-gpu-tensor-mapAsync', durationMilliseconds: performance.now() - mapStarted, bytes: byteLength });
+      }
       const result = new Float32Array(staging.getMappedRange().slice(0));
       assertFiniteArray(result, 'GPU tensor readback');
       return result;
     } finally {
-      if (!tensorLeaseReleased) tensor.releaseFromBatch();
+      tensor.releaseFromBatch();
       if (staging?.mapState === 'mapped') staging.unmap();
       staging?.destroy();
+      if (staging !== undefined && this.onProfileEvent !== undefined) {
+        this.emitProfile({ kind: 'buffer-release', label: 'explicit-gpu-tensor-readback', durationMilliseconds: 0, bytes: byteLength });
+      }
     }
   }
 
@@ -660,6 +675,209 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
       this.finishComputePass(encoder, compute.pass, 'adamwApply', compute, parameterBuffer);
       return this.read(parameterBuffer, length);
     });
+  }
+
+  async globalGradientNormDevice(gradients: readonly GpuTensor[]): Promise<number> {
+    this.assertUsable();
+    if (gradients.length === 0) throw new RangeError('Global gradient norm requires at least one tensor');
+    let totalWorkgroups = 0;
+    const workgroups: number[] = [];
+    for (const gradient of gradients) {
+      gradient.assertUsable(this);
+      if (gradient.size <= 0) throw new RangeError('Gradient tensors must not be empty');
+      const count = Math.ceil(gradient.size / 256);
+      if (count > this.device.limits.maxComputeWorkgroupsPerDimension) {
+        throw new RangeError('Gradient tensor exceeds the device workgroup dispatch limit');
+      }
+      workgroups.push(count);
+      totalWorkgroups += count;
+      if (!Number.isSafeInteger(totalWorkgroups)) throw new RangeError('Gradient reduction workgroup count overflowed');
+    }
+
+    const partialBytes = totalWorkgroups * Float32Array.BYTES_PER_ELEMENT;
+    if (partialBytes > this.device.limits.maxStorageBufferBindingSize
+      || partialBytes > this.device.limits.maxBufferSize) {
+      throw new RangeError('Gradient norm partial buffer exceeds device storage limits');
+    }
+
+    const partialPipeline = await this.pipeline('gradientNormPartial', GRADIENT_NORM_PARTIAL_SHADER);
+    const reducePipeline = await this.pipeline('gradientNormReduce', GRADIENT_NORM_REDUCE_SHADER);
+    this.assertUsable();
+    const retained: GpuTensor[] = [];
+    const staging = this.device.createBuffer({
+      size: Float32Array.BYTES_PER_ELEMENT,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      label: 'gradient-norm-readback',
+    });
+    if (this.onProfileEvent !== undefined) {
+      this.emitProfile({ kind: 'buffer-acquire', label: 'gradient-norm-readback', durationMilliseconds: 0, bytes: 4, reused: false });
+    }
+    try {
+      for (const gradient of gradients) {
+        gradient.retainForBatch(this);
+        retained.push(gradient);
+      }
+
+      const squaredNorm = await this.withBuffers(async (track) => {
+        const partials = track(this.acquireBuffer(
+          totalWorkgroups * Float32Array.BYTES_PER_ELEMENT,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+          'gradient-norm-partials',
+        ));
+        const output = track(this.acquireBuffer(
+          Float32Array.BYTES_PER_ELEMENT,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+          'gradient-norm-output',
+        ));
+        const encoder = this.device.createCommandEncoder({ label: 'gradient-norm-encoder' });
+        const partialPass = encoder.beginComputePass({ label: 'gradient-norm-partials' });
+        partialPass.setPipeline(partialPipeline);
+        let partialOffset = 0;
+        for (let index = 0; index < gradients.length; index += 1) {
+          const gradient = gradients[index]!;
+          const dimensions = track(this.uniform(new Uint32Array([
+            gradient.size, partialOffset, 0, 0,
+          ])));
+          const bindGroup = this.device.createBindGroup({
+            layout: partialPipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: gradient.buffer } },
+              { binding: 1, resource: { buffer: partials } },
+              { binding: 2, resource: { buffer: dimensions } },
+            ],
+          });
+          partialPass.setBindGroup(0, bindGroup);
+          partialPass.dispatchWorkgroups(workgroups[index]!);
+          partialOffset += workgroups[index]!;
+        }
+        partialPass.end();
+
+        const reduceDimensions = track(this.uniform(new Uint32Array([totalWorkgroups, 0, 0, 0])));
+        const reduceBindGroup = this.device.createBindGroup({
+          layout: reducePipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: partials } },
+            { binding: 1, resource: { buffer: output } },
+            { binding: 2, resource: { buffer: reduceDimensions } },
+          ],
+        });
+        const reducePass = encoder.beginComputePass({ label: 'gradient-norm-reduce' });
+        reducePass.setPipeline(reducePipeline);
+        reducePass.setBindGroup(0, reduceBindGroup);
+        reducePass.dispatchWorkgroups(1);
+        reducePass.end();
+        encoder.copyBufferToBuffer(output, 0, staging, 0, Float32Array.BYTES_PER_ELEMENT);
+        const copyStarted = this.onProfileEvent === undefined ? 0 : performance.now();
+        this.submit(encoder.finish(), 'gradient-norm-reduction');
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'readback-copy', label: 'gradient-norm', durationMilliseconds: performance.now() - copyStarted, bytes: 4 });
+        const mapStarted = this.onProfileEvent === undefined ? 0 : performance.now();
+        await staging.mapAsync(GPUMapMode.READ);
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'map-wait', label: 'gradient-norm-mapAsync', durationMilliseconds: performance.now() - mapStarted, bytes: 4 });
+        const value = new Float32Array(staging.getMappedRange().slice(0))[0]!;
+        if (!Number.isFinite(value) || value < 0) {
+          throw new RangeError('GPU gradient norm reduction produced an invalid squared norm');
+        }
+        return value;
+      });
+      return Math.sqrt(squaredNorm);
+    } finally {
+      if (staging.mapState === 'mapped') staging.unmap();
+      staging.destroy();
+      if (this.onProfileEvent !== undefined) {
+        this.emitProfile({ kind: 'buffer-release', label: 'gradient-norm-readback', durationMilliseconds: 0, bytes: 4 });
+      }
+      for (const gradient of retained) gradient.releaseFromBatch();
+    }
+  }
+
+  async adamwStepDevice(
+    entries: readonly GpuAdamWDeviceEntry[],
+    options: GpuAdamWDeviceOptions,
+  ): Promise<void> {
+    this.assertUsable();
+    if (entries.length === 0) throw new RangeError('Device AdamW requires at least one parameter');
+    if (!Number.isSafeInteger(options.step) || options.step <= 0 || options.step > 0xffff_ffff
+      || !Number.isFinite(options.learningRate) || options.learningRate <= 0
+      || !Number.isFinite(options.beta1) || options.beta1 < 0 || options.beta1 >= 1
+      || !Number.isFinite(options.beta2) || options.beta2 < 0 || options.beta2 >= 1
+      || !Number.isFinite(options.epsilon) || options.epsilon <= 0
+      || !Number.isFinite(options.weightDecay) || options.weightDecay < 0
+      || options.learningRate * options.weightDecay > 1
+      || !Number.isFinite(options.clipScale) || options.clipScale <= 0 || options.clipScale > 1) {
+      throw new RangeError('Invalid device AdamW hyperparameters');
+    }
+
+    const names = new Set<string>();
+    for (const entry of entries) {
+      if (names.has(entry.name)) throw new Error(`Duplicate device optimizer parameter: ${entry.name}`);
+      names.add(entry.name);
+      for (const tensor of [entry.parameter, entry.gradient, entry.firstMoment, entry.secondMoment]) {
+        tensor.assertUsable(this);
+      }
+      const size = entry.parameter.size;
+      if (Math.ceil(size / 256) > this.device.limits.maxComputeWorkgroupsPerDimension
+        || size * Float32Array.BYTES_PER_ELEMENT > this.device.limits.maxStorageBufferBindingSize) {
+        throw new RangeError(`Device AdamW parameter exceeds storage or dispatch limits for ${entry.name}`);
+      }
+      if (size === 0 || entry.gradient.size !== size
+        || entry.firstMoment.size !== size || entry.secondMoment.size !== size) {
+        throw new RangeError(`Device AdamW tensor sizes do not match for ${entry.name}`);
+      }
+      if (entry.parameter.shape.some((dimension, index) =>
+        dimension !== entry.gradient.shape[index]
+        || dimension !== entry.firstMoment.shape[index]
+        || dimension !== entry.secondMoment.shape[index])) {
+        throw new RangeError(`Device AdamW tensor shapes do not match for ${entry.name}`);
+      }
+    }
+
+    const pipeline = await this.pipeline('adamwResident', ADAMW_RESIDENT_SHADER);
+    this.assertUsable();
+    const retained: GpuTensor[] = [];
+    try {
+      for (const entry of entries) {
+        for (const tensor of [entry.parameter, entry.gradient, entry.firstMoment, entry.secondMoment]) {
+          tensor.retainForBatch(this);
+          retained.push(tensor);
+        }
+      }
+
+      await this.withBuffers(async (track) => {
+        const encoder = this.device.createCommandEncoder({ label: 'adamw-resident-encoder' });
+        const pass = encoder.beginComputePass({ label: 'adamw-resident-update' });
+        pass.setPipeline(pipeline);
+        for (const entry of entries) {
+          const bytes = new ArrayBuffer(32);
+          const view = new DataView(bytes);
+          view.setUint32(0, entry.parameter.size, true);
+          view.setUint32(4, options.step, true);
+          view.setFloat32(8, options.learningRate, true);
+          view.setFloat32(12, options.beta1, true);
+          view.setFloat32(16, options.beta2, true);
+          view.setFloat32(20, options.epsilon, true);
+          view.setFloat32(24, options.weightDecay, true);
+          view.setFloat32(28, options.clipScale, true);
+          const dimensions = track(this.uniform(new Uint8Array(bytes)));
+          const bindGroup = this.device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: entry.parameter.buffer } },
+              { binding: 1, resource: { buffer: entry.gradient.buffer } },
+              { binding: 2, resource: { buffer: entry.firstMoment.buffer } },
+              { binding: 3, resource: { buffer: entry.secondMoment.buffer } },
+              { binding: 4, resource: { buffer: dimensions } },
+            ],
+          });
+          pass.setBindGroup(0, bindGroup);
+          pass.dispatchWorkgroups(Math.ceil(entry.parameter.size / 256));
+        }
+        pass.end();
+        this.submit(encoder.finish(), 'adamw-resident');
+        await this.device.queue.onSubmittedWorkDone();
+      });
+    } finally {
+      for (const tensor of retained) tensor.releaseFromBatch();
+    }
   }
 
   async dispose(): Promise<void> {

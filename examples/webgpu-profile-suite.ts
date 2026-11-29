@@ -8,6 +8,8 @@ import { WebGPUResidentDecoder } from '../src/inference/webgpu-resident.js';
 import { AdamW, type AdamWBackend } from '../src/optim/adamw.js';
 import { crossEntropy, type AsyncMathBackend } from '../src/tensor/tensor.js';
 import { sampleNextToken } from '../src/inference/sampler.js';
+import { Trainer } from '../src/training/trainer.js';
+import type { GpuAdamWDeviceEntry, GpuAdamWDeviceOptions, GpuTrainingBackend } from '../src/backends/webgpu/autograd.js';
 
 const SEED = 20261129;
 const WARMUPS = 3;
@@ -131,9 +133,10 @@ class EventCollector {
   }
 }
 
-class ProfiledBackend implements AsyncMathBackend, AdamWBackend {
-  get optimizerStateLocation(): 'host' | 'device' {
-    return this.inner.optimizerStateLocation;
+class ProfiledBackend implements AsyncMathBackend, AdamWBackend, GpuTrainingBackend {
+  // The legacy array-based stepWebGPU path used by profileTraining keeps moments on the host.
+  get optimizerStateLocation(): 'host' {
+    return 'host';
   }
   private readonly operations = new Map<string, { calls: number; inputBytes: number; outputBytes: number; durations: number[]; shapes: Map<string, number> }>();
   constructor(private readonly inner: WebGPUBackend) {}
@@ -176,6 +179,12 @@ class ProfiledBackend implements AsyncMathBackend, AdamWBackend {
   adamwApply(p: Float32Array, m: Float32Array, v: Float32Array, options: Parameters<NonNullable<AdamWBackend['adamwApply']>>[3]) {
     this.shape('adamwApply', `n=${p.length}`);
     return this.measure('adamwApply', bytes(p) + bytes(m) + bytes(v), () => this.inner.adamwApply(p, m, v, options), bytes);
+  }
+  globalGradientNormDevice(gradients: Parameters<WebGPUBackend['globalGradientNormDevice']>[0]) {
+    return this.inner.globalGradientNormDevice(gradients);
+  }
+  adamwStepDevice(entries: readonly GpuAdamWDeviceEntry[], options: GpuAdamWDeviceOptions) {
+    return this.inner.adamwStepDevice(entries, options);
   }
 }
 
@@ -554,20 +563,95 @@ async function profileTraining(
   return { id, model: modelMetadata(config, gpuModel), batchSize, sequenceLength, firstGpuStep: { milliseconds: firstGpuStepMilliseconds, pipelineAndAllocationEvents: firstGpuStepEvents }, cpu, gpu, memory: { kvCacheBytes: 0, parameterBytes, gradientBytes: parameterBytes, optimizerStateBytes: parameterBytes * 2, inputTokenBytes: batch.inputs.byteLength + batch.targets.byteLength, attentionScoreBytesPerLayer, estimatedAttentionScoreBytesAllLayers: attentionScoreBytesPerLayer * config.numLayers, activationMemory: 'not directly observable from the current Tensor API; attention-score estimate is reported separately' } };
 }
 
+async function profileDeviceResidentTraining(
+  id: string,
+  config: ModelConfig,
+  backend: ProfiledBackend,
+  collector: EventCollector,
+): Promise<Record<string, unknown>> {
+  const model = new Transformer(config, SEED);
+  const trainer = new Trainer(model, {
+    batchSize: 1,
+    sequenceLength: 64,
+    optimizer: { learningRate: 1e-3, weightDecay: 0.01, maxGradientNorm: 1 },
+    seed: SEED,
+  });
+  const dataset = new TokenDataset([
+    'A Future represents a computation that may complete later.',
+    'An executor polls tasks and schedules futures after wake notifications.',
+    'A bounded channel applies backpressure when producers outpace consumers.',
+    'Async tasks are scheduled independently from operating system threads.',
+    'Cancellation drops a future and releases its owned state.',
+  ]);
+  const samples: number[] = [];
+  const losses: number[] = [];
+  const gradientNorms: number[] = [];
+  const started = performance.now();
+  backend.reset();
+  collector.reset();
+  collector.setPhase(`${id}:device-resident-training`);
+  const run = await trainer.trainWebGPU(dataset, WARMUPS + SAMPLES, backend, {
+    onStep: (result) => {
+      losses.push(result.loss);
+      gradientNorms.push(result.gradientNorm);
+    },
+    onStepTiming: (_result, elapsedMilliseconds) => samples.push(elapsedMilliseconds),
+  });
+  const elapsedMilliseconds = performance.now() - started;
+  const measured = samples.slice(WARMUPS);
+  const state = trainer.getState();
+  if (run.completedSteps !== WARMUPS + SAMPLES
+    || state.step !== run.completedSteps
+    || state.optimizer.step !== run.completedSteps) {
+    throw new Error(`${id}: device-resident training completed ${run.completedSteps} steps`);
+  }
+  await trainer.disposeWebGPUState(backend);
+  return {
+    id,
+    model: modelMetadata(config, model),
+    batchSize: 1,
+    sequenceLength: 64,
+    warmupSteps: WARMUPS,
+    measuredSteps: SAMPLES,
+    elapsedMilliseconds,
+    medianStepMilliseconds: summarize(measured).medianMilliseconds,
+    p95StepMilliseconds: summarize(measured).p95Milliseconds,
+    stepsPerSecond: SAMPLES / (measured.reduce((sum, value) => sum + value, 0) / 1000),
+    meanLoss: losses.slice(WARMUPS).reduce((sum, value) => sum + value, 0) / SAMPLES,
+    meanGradientNorm: gradientNorms.slice(WARMUPS).reduce((sum, value) => sum + value, 0) / SAMPLES,
+    optimizerUpdateLocation: 'device',
+    optimizerStep: state.optimizer.step,
+    deviceDataFlow: {
+      parameterTensors: model.parameters.length,
+      persistentParameterBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT,
+      persistentAdamWStateBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT * 2,
+      initialParameterAndOptimizerUploadBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT * 3,
+      gradientReadbackBytesPerStep: 0,
+      scalarReadbackBytesPerStep: 2 * Float32Array.BYTES_PER_ELEMENT,
+      stateSyncReadbackBytes: model.parameterCount * Float32Array.BYTES_PER_ELEMENT * 3,
+      optimizerDispatchesPerStep: model.parameters.length,
+      gradientNormWorkgroupsPerStep: model.parameters.reduce((sum, parameter) => sum + Math.ceil(parameter.tensor.size / 256), 0),
+    },
+    backendEvents: collector.report(),
+  };
+}
+
 export async function runWebGPUProfileSuite(
   onProgress?: (progress: WebGPUProfileProgress) => void,
 ): Promise<Record<string, unknown>> {
   const events = new EventCollector();
   const backend = await WebGPUBackend.create({ onProfileEvent: events.onEvent, enableGpuTimestamps: true });
+  const profiled = new ProfiledBackend(backend);
   const started = performance.now();
   const inference: unknown[] = [];
   const training: unknown[] = [];
+  const deviceTraining: unknown[] = [];
   const failures: { profile: string; error: string }[] = [];
   const trainingProfiles = [
     ...([1, 2, 4, 8] as const).map((batchSize) => [batchSize, 64] as const),
     ...([16, 64, 128, 256] as const).map((sequenceLength) => [1, sequenceLength] as const),
   ];
-  const totalProfiles = 4 + MODEL_PROFILES.length + trainingProfiles.length + MODEL_PROFILES.slice(1).length;
+  const totalProfiles = 4 + MODEL_PROFILES.length + trainingProfiles.length + MODEL_PROFILES.slice(1).length + MODEL_PROFILES.length;
   let completedProfiles = 0;
   const profileStarted = (profile: string): void => {
     onProgress?.({ profile, completedProfiles, totalProfiles, status: 'running' });
@@ -616,6 +700,14 @@ export async function runWebGPUProfileSuite(
       catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
       profileFinished(id, errorMessage);
     }
+    for (const profile of MODEL_PROFILES) {
+      const id = `device-training-${profile.id}`;
+      profileStarted(id);
+      let errorMessage: string | undefined;
+      try { deviceTraining.push(await profileDeviceResidentTraining(id, profile.config, profiled, events)); }
+      catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
+      profileFinished(id, errorMessage);
+    }
     const pool = backend.bufferPool;
     if (pool.leasedCount !== 0 || pool.leasedByteLength !== 0) {
       failures.push({ profile: 'resource-lifecycle', error: `GPU buffer pool retained ${pool.leasedCount} leases / ${pool.leasedByteLength} bytes after profiling` });
@@ -632,29 +724,20 @@ export async function runWebGPUProfileSuite(
         limits: { maxBufferSize: backend.device.limits.maxBufferSize, maxStorageBufferBindingSize: backend.device.limits.maxStorageBufferBindingSize, maxComputeWorkgroupsPerDimension: backend.device.limits.maxComputeWorkgroupsPerDimension, maxComputeInvocationsPerWorkgroup: backend.device.limits.maxComputeInvocationsPerWorkgroup },
         features: { timestampQueryAvailable: timestampQuery, timestampQueryEnabled: backend.gpuTimestampsEnabled, reason: backend.gpuTimestampsEnabled ? 'Timestamp queries enabled; compute-pass GPU durations are collected separately from host timings.' : timestampQuery ? 'The adapter advertises timestamp-query, but device creation with the feature failed; profiling continued without GPU timestamps.' : 'The adapter does not expose timestamp-query, so shader-only GPU durations are unavailable.' },
       },
-      methodology: { seed: SEED, warmupSamples: WARMUPS, measuredSamples: SAMPLES, order: 'CPU and GPU training alternate execution order; reference/cached inference alternates order; only the first small-model inference profile measures backend cold-start pipeline creation', timing: 'performance.now host elapsed; backend events distinguish writeBuffer call, submit call, readback copy submit, mapAsync wait and optional GPU timestamps', outliers: 'No samples discarded', eventStorage: 'Bounded deterministic reservoir: at most 128 duration samples per backend-event key and 4096 per operation; aggregate counts and byte totals remain exact', correctness: 'Reference and cached generated token IDs compared exactly; training checks finite loss and gradient norms' },
+      methodology: { seed: SEED, warmupSamples: WARMUPS, measuredSamples: SAMPLES, order: 'CPU and GPU training alternate execution order; reference/cached inference alternates order; only the first small-model inference profile measures backend cold-start pipeline creation', timing: 'performance.now host elapsed; backend events distinguish writeBuffer call, submit call, readback copy submit, mapAsync wait and optional GPU timestamps', outliers: 'No samples discarded', eventStorage: 'Bounded deterministic reservoir: at most 128 duration samples per backend-event key and 4096 per operation; aggregate counts and byte totals remain exact', correctness: 'Reference and cached generated token IDs compared exactly; training checks finite loss and gradient norms; device-resident training is measured separately with persistent parameters and AdamW moments' },
       workloadMatrix: {
         inferenceSequence: [16, 64, 128, 256].map((promptTokens) => ({ promptTokens, generatedTokens: 16, model: 'small' })),
         inferenceModels: MODEL_PROFILES.map((profile) => ({ id: profile.id, ...profile.config, promptTokens: 32, generatedTokens: 16 })),
         trainingBatchScaling: [1, 2, 4, 8].map((batchSize) => ({ batchSize, sequenceLength: 64, model: 'small' })),
         trainingSequenceScaling: [16, 64, 128, 256].map((sequenceLength) => ({ batchSize: 1, sequenceLength, model: 'small' })),
         trainingModelScaling: MODEL_PROFILES.map((profile) => ({ model: profile.id, dModel: profile.config.dModel, layers: profile.config.numLayers, batchSize: 1, sequenceLength: 64 })),
+        deviceResidentTraining: MODEL_PROFILES.map((profile) => ({ model: profile.id, dModel: profile.config.dModel, layers: profile.config.numLayers, batchSize: 1, sequenceLength: 64, warmupSteps: WARMUPS, measuredSteps: SAMPLES })),
       },
-      inference, training,
-      memory: { poolAcquireCount: pool.acquireCount, poolReuseCount: pool.reuseCount, poolCreatedCount: pool.createdCount, leasedBuffers: pool.leasedCount, leasedBytes: pool.leasedByteLength, peakLeasedBytes: pool.peakLeasedByteLength, cachedBytes: pool.cachedByteLength, note: 'GPU API does not expose total physical device memory usage; values cover RustMind buffer-pool accounting only.' },
-      correctness: { allInferenceProfilesMatched: inference.length === 7 && failures.every((failure) => !['sequence-16', 'sequence-64', 'sequence-128', 'sequence-256', 'model-small', 'model-medium', 'model-large'].includes(failure.profile)) && inference.length === 7 && inference.every((item) => (item as { generatedTokensMatched?: boolean; cpu?: { generatedTokensMatched?: boolean } }).generatedTokensMatched === true && (item as { cpu?: { generatedTokensMatched?: boolean } }).cpu?.generatedTokensMatched === true), attemptedInferenceProfiles: 7, completedInferenceProfiles: inference.length, failedInferenceProfiles: failures.filter((failure) => ['sequence-16', 'sequence-64', 'sequence-128', 'sequence-256', 'model-small', 'model-medium', 'model-large'].includes(failure.profile)).map((failure) => failure.profile), finiteTrainingMetrics: training.length === 10, noOutstandingGpuBufferLeases: pool.leasedCount === 0 && pool.leasedByteLength === 0 },
+      inference, training, deviceTraining,
+      memory: { poolAcquireCount: pool.acquireCount, poolReuseCount: pool.reuseCount, poolCreatedCount: pool.createdCount, leasedBuffers: pool.leasedCount, leasedBytes: pool.leasedByteLength, peakLeasedBytes: pool.peakLeasedByteLength, cachedBytes: pool.cachedByteLength },
+      correctness: { finiteDeviceTrainingMetrics: deviceTraining.length === MODEL_PROFILES.length && deviceTraining.every((item) => { const profile = item as { elapsedMilliseconds?: number; medianStepMilliseconds?: number; meanLoss?: number; meanGradientNorm?: number; optimizerStep?: number; optimizerUpdateLocation?: string }; return Number.isFinite(profile.elapsedMilliseconds) && Number.isFinite(profile.medianStepMilliseconds) && Number.isFinite(profile.meanLoss) && Number.isFinite(profile.meanGradientNorm) && profile.optimizerStep === WARMUPS + SAMPLES && profile.optimizerUpdateLocation === 'device'; }), allInferenceProfilesMatched: inference.length === 7 && failures.every((failure) => !['sequence-16', 'sequence-64', 'sequence-128', 'sequence-256', 'model-small', 'model-medium', 'model-large'].includes(failure.profile)) && inference.length === 7 && inference.every((item) => (item as { generatedTokensMatched?: boolean; cpu?: { generatedTokensMatched?: boolean } }).generatedTokensMatched === true && (item as { cpu?: { generatedTokensMatched?: boolean } }).cpu?.generatedTokensMatched === true), attemptedInferenceProfiles: 7, completedInferenceProfiles: inference.length, failedInferenceProfiles: failures.filter((failure) => ['sequence-16', 'sequence-64', 'sequence-128', 'sequence-256', 'model-small', 'model-medium', 'model-large'].includes(failure.profile)).map((failure) => failure.profile), finiteTrainingMetrics: training.length === 10, noOutstandingGpuBufferLeases: pool.leasedCount === 0 && pool.leasedByteLength === 0 },
       failures,
       durationMilliseconds: performance.now() - started,
-      limitations: [
-        'Timestamp queries add query-resolve and mapping work; use them to compare kernel execution, not as an uninstrumented end-to-end latency baseline.',
-        'Queue-submit duration is host submit-call time, not GPU completion time.',
-        'writeBuffer duration measures the host API call; browser-internal transfer completion is not observable here.',
-        'mapAsync wait includes queue completion and mapping readiness; it is not pure readback-copy time.',
-        'Backend operation dimensions are not currently emitted as per-call shape histograms; aggregate input/output bytes and operation counts are reported. QK and attention-times-V are both represented by batched matmul in the current interface and cannot be reliably distinguished without adding semantic labels in Transformer.',
-        'Per-position cached position 0 includes prefill; positions 1 onward are steady-state single-token decodes. Reference positions recompute the full context.',
-        'Peak memory is buffer-pool leased bytes, not total browser/GPU allocation or driver memory.',
-        'Training forward/backward host durations include async backend waits; operation-level GPU timings remain unavailable without timestamp queries.',
-      ],
     };
   } finally {
     await backend.dispose();

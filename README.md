@@ -32,9 +32,9 @@ The model starts with seeded random parameters and learns through next-token pre
 - **Autograd:** Dynamic computation graph, reverse-mode differentiation and gradient accumulation.
 - **Transformer:** Token and position embeddings, causal multi-head attention, feed-forward blocks, GELU, residual connections and tied embeddings.
 - **Training:** Deterministic batches, next-token cross-entropy, gradient clipping, AdamW and learning-rate scheduling.
-- **WebGPU:** Tiled and batched matrix multiplication, softmax, GELU, LayerNorm, GPU-resident inference and a GPU reverse-mode autograd graph used by Transformer training.
+- **WebGPU:** Tiled and batched matrix multiplication, softmax, GELU, LayerNorm, GPU-resident inference, a GPU reverse-mode autograd graph, and persistent device-resident Transformer parameters, gradients and AdamW moments during training. Global gradient norm and clipping are computed on the GPU; each training step reads back only the loss and norm scalars.
 - **Inference:** CPU and WebGPU autoregressive generation with temperature, top-k sampling and incremental per-layer KV caching.
-- **Persistence:** Versioned binary checkpoints and IndexedDB storage.
+- **Persistence:** Versioned binary checkpoints, optimizer/RNG state restoration and IndexedDB storage.
 - **Evaluation:** Validation loss/perplexity and normalized phrase coverage for held-out questions, with phrase-boundary matching and macro/micro aggregation.
 
 ## Benchmark highlights
@@ -49,7 +49,7 @@ Benchmarks were collected on a Mac Studio M4 Max using Chrome 160 and an Apple M
 
 GPU-resident KV-cached inference generated 16 tokens from a 256-token prompt in 26.3 ms, compared with 2,151.1 ms for full-context reference generation. All seven inference profiles produced exact reference/cached token matches.
 
-See [the benchmark report](docs/benchmarks.md) for the full training and inference matrices, methodology and memory results.
+A reproducible 250-step CPU training run on the 28-document corpus reduced validation loss from 5.6129 to 2.9903 and validation perplexity from 273.95 to 19.89. The run processed 15,150 training tokens and 4,513 validation tokens with a 35,840-parameter model. See [the benchmark report](docs/benchmarks.md) for the run details and the full WebGPU training and inference matrices.
 
 ## Requirements
 
@@ -78,6 +78,12 @@ The audit checks globally unique record IDs, source separation across all three 
 pnpm benchmark
 ```
 
+Run the seeded corpus training experiment and save its metrics to `experiments/results/rust-async-cpu-training.json`:
+
+```bash
+pnpm experiment:cpu -- 250
+```
+
 The benchmark reports the runtime, random seed, CPU matrix multiplication latency, model parameter count, training-step loss, gradient norm, elapsed time and throughput.
 
 ## Run the WebGPU smoke test
@@ -89,7 +95,9 @@ pnpm build
 python3 -m http.server 8000
 ```
 
-Open `http://localhost:8000/examples/webgpu-smoke.html`. The validation runs the WGSL kernels against the CPU reference, exercises concurrent pipeline creation and dispatch, checks Transformer training and inference, reports adapter limits and timings, and verifies that pooled buffers have been released before the device is destroyed.
+Open `http://localhost:8000/examples/webgpu-smoke.html`. The validation runs the WGSL kernels against the CPU reference, checks Transformer forward/backward and device-resident AdamW updates, exercises multi-step training, saves and restores an IndexedDB checkpoint, compares resumed training with an uninterrupted run, and verifies buffer release.
+
+Open `http://localhost:8000/examples/webgpu-profile-suite.html` to run the complete CPU/WebGPU workload matrix plus separate device-resident training profiles for the small, medium and large models. The page downloads the resulting JSON report.
 
 ## Project layout
 
@@ -120,4 +128,4 @@ examples/         CPU/WebGPU training examples and GPU smoke page
 - `ml-matrix` is used as an independent CPU reference in numerical tests.
 - CPU tensor operations provide the reference implementation.
 - WebGPU kernels provide GPU execution for the implemented operations.
-- The core library has no UI-framework dependency. A browser demo can consume it through the library API.
+- The core library exposes a framework-independent API.

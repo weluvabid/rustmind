@@ -100,23 +100,30 @@ Generated token IDs matched exactly between reference and cached generation in a
 - No GPU buffer leases remained outstanding after the benchmark suite.
 - Peak leased buffer-pool memory was 11.62 MB; 87.10 MB remained cached in the pool after the run.
 
-The memory figures describe RustMind's buffer-pool accounting. They are not measurements of total browser, driver or physical GPU memory.
 
-## Training run
+## Corpus training run
 
-A separate 25-step CPU training run used the Rust async and futures corpus with a 35,840-parameter model.
+The seeded CPU experiment trained the 35,840-parameter model for 250 steps on the expanded Rust async corpus. Evaluation uses the same deterministic validation windows before and after training.
 
 | Metric | Result |
 |---|---:|
 | Seed | `20261129` |
-| Training / validation tokens | 6,125 / 854 |
-| Training steps | 25 |
-| Final training loss | 4.59561 |
-| Validation loss | 5.59065 → 4.47131 |
-| Validation perplexity | 267.91 → 87.47 |
-| Checkpoint size | 436,581 bytes |
+| Training / validation documents | 28 / 8 |
+| Training / validation tokens | 15,150 / 4,513 |
+| Held-out questions | 10 |
+| Training steps | 250 |
+| Elapsed time | 15.01 s |
+| Throughput | 16.65 steps/s |
+| Mean training loss, final 20 steps | 3.0312 |
+| Validation loss | 5.6129 → 2.9903 |
+| Validation perplexity | 273.95 → 19.89 |
+| Checkpoint size | 436,582 bytes |
 
-Validation loss decreased by 1.11934 over the run, while validation perplexity decreased from 267.91 to 87.47.
+The run configuration and complete metrics are stored in `experiments/results/rust-async-cpu-training.json` and can be reproduced with `pnpm experiment:cpu -- 250`.
+
+## Device-resident WebGPU training
+
+The browser profile suite reports a separate `deviceTraining` matrix for the small, medium and large models. Each profile includes per-step latency, throughput, loss, gradient norm, optimizer step count, persistent parameter and AdamW-state bytes, scalar readback bytes, gradient readback bytes, optimizer dispatch count and gradient-norm reduction workgroups. The training path keeps parameter, gradient and optimizer tensors on the device between steps; it reads back the loss and global gradient norm scalars per step and synchronizes model and optimizer state at the run boundary.
 
 ## Earlier CPU reference measurements
 

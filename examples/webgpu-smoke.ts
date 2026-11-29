@@ -8,6 +8,8 @@ import { Generator } from '../src/inference/generator.js';
 import { WebGPUResidentDecoder } from '../src/inference/webgpu-resident.js';
 import { GpuAutogradGraph } from '../src/backends/webgpu/autograd.js';
 import { computeTransformerGradientsWebGPU } from '../src/nn/gpu-transformer-training.js';
+import { CheckpointStore } from '../src/persistence/checkpoint-store.js';
+import { decodeCheckpoint, encodeCheckpoint, restoreCheckpoint } from '../src/persistence/checkpoint.js';
 
 export interface WebGPUSmokeReport {
   readonly status: 'passed';
@@ -439,6 +441,10 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     }
     model.zeroGrad();
 
+    const referenceModel = new Transformer(model.config, 1);
+    referenceModel.loadParameterState(model.getParameterState());
+    const referenceTrainer = new Trainer(referenceModel, trainer.config);
+    const referenceTraining = referenceTrainer.trainBatch(batch);
     const training = await timed(
       timings,
       'transformerGpuTrainingStep',
@@ -451,8 +457,91 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     if (Math.abs(training.loss - gpuAutograd.loss) > 3e-3) {
       throw new Error(`GPU Trainer loss changed before the first optimizer update: ${training.loss} vs ${gpuAutograd.loss}`);
     }
+    if (Math.abs(training.loss - referenceTraining.loss) > 3e-3) {
+      throw new Error(`GPU optimizer training loss differs from CPU reference: ${training.loss} vs ${referenceTraining.loss}`);
+    }
+    assertClose(
+      Float32Array.of(training.gradientNorm, training.clipScale),
+      Float32Array.of(referenceTraining.gradientNorm, referenceTraining.clipScale),
+      5e-3,
+      'GPU global gradient norm and clipping scale',
+    );
+    for (const parameter of model.parameters) {
+      const reference = referenceModel.parameters.find((entry) => entry.name === parameter.name);
+      if (reference === undefined) throw new Error(`Missing CPU optimizer parameter ${parameter.name}`);
+      assertClose(parameter.tensor.data, reference.tensor.data, 5e-3, `GPU AdamW parameter ${parameter.name}`);
+    }
+    const gpuMoments = trainer.getState().optimizer.parameters;
+    const cpuMoments = referenceTrainer.getState().optimizer.parameters;
+    if (gpuMoments.length !== cpuMoments.length) throw new Error('GPU AdamW moment count differs from CPU reference');
+    for (let index = 0; index < gpuMoments.length; index += 1) {
+      assertClose(gpuMoments[index]!.firstMoment, cpuMoments[index]!.firstMoment, 5e-3, `GPU AdamW first moment ${gpuMoments[index]!.name}`);
+      assertClose(gpuMoments[index]!.secondMoment, cpuMoments[index]!.secondMoment, 5e-3, `GPU AdamW second moment ${gpuMoments[index]!.name}`);
+    }
     checks.push('Full Transformer GPU autograd matches CPU loss and every parameter gradient at batch sizes 1 and 2');
+    checks.push('Device-resident AdamW parameters and moments match the CPU reference update');
     checks.push('Transformer CPU/GPU forward parity and one GPU-resident-graph training step');
+
+    const multiStepRun = await trainer.trainWebGPU(dataset, 3, backend);
+    if (multiStepRun.completedSteps !== 3 || trainer.getState().step !== 4) {
+      throw new Error('Persistent GPU training did not complete the expected optimizer steps');
+    }
+    checks.push('Multi-step training reuses resident model parameters and AdamW moments');
+
+    let resumedTrainer: Trainer | undefined;
+    const checkpointStore = new CheckpointStore();
+    const checkpointId = 'webgpu-smoke-resume';
+    try {
+      const checkpointBytes = encodeCheckpoint(model, trainer);
+      await checkpointStore.save(checkpointId, checkpointBytes);
+      await checkpointStore.close();
+      const reopenedStore = new CheckpointStore();
+      try {
+        const persistedBytes = await reopenedStore.load(checkpointId);
+        if (persistedBytes === undefined) throw new Error('IndexedDB checkpoint was not found after reopening the store');
+        const resumedModel = new Transformer(model.config, 1);
+        resumedTrainer = new Trainer(resumedModel, trainer.config);
+        restoreCheckpoint(decodeCheckpoint(persistedBytes), resumedModel, resumedTrainer);
+        await trainer.trainWebGPU(dataset, 1, backend);
+        await resumedTrainer.trainWebGPU(dataset, 1, backend);
+        const expectedParameters = model.getParameterState();
+        const actualParameters = resumedModel.getParameterState();
+        for (let index = 0; index < expectedParameters.length; index += 1) {
+          assertClose(
+            actualParameters[index]!.values,
+            expectedParameters[index]!.values,
+            1e-5,
+            `IndexedDB resume parameter ${expectedParameters[index]!.name}`,
+          );
+        }
+        const resumedOptimizer = resumedTrainer.getState().optimizer;
+        const expectedOptimizer = trainer.getState().optimizer;
+        if (resumedOptimizer.step !== expectedOptimizer.step
+          || resumedOptimizer.parameters.length !== expectedOptimizer.parameters.length) {
+          throw new Error('IndexedDB resume restored a different optimizer state');
+        }
+        for (let index = 0; index < expectedOptimizer.parameters.length; index += 1) {
+          assertClose(
+            resumedOptimizer.parameters[index]!.firstMoment,
+            expectedOptimizer.parameters[index]!.firstMoment,
+            1e-5,
+            `IndexedDB resumed first moment ${expectedOptimizer.parameters[index]!.name}`,
+          );
+          assertClose(
+            resumedOptimizer.parameters[index]!.secondMoment,
+            expectedOptimizer.parameters[index]!.secondMoment,
+            1e-5,
+            `IndexedDB resumed second moment ${expectedOptimizer.parameters[index]!.name}`,
+          );
+        }
+        checks.push('IndexedDB checkpoint survives store reopening and resumes GPU training deterministically');
+      } finally {
+        await reopenedStore.delete(checkpointId).catch(() => undefined);
+        await reopenedStore.close();
+      }
+    } finally {
+      await checkpointStore.close();
+    }
 
     // Validate the full resident prompt-prefill and incremental decode logits,
     // not merely their sampled token IDs. This covers the new embedding,
@@ -573,8 +662,8 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     }
     checks.push('GPU-resident tensors and single-submit dependent command batch');
 
-    // P9 device-resident reverse-mode graph. The entire forward and backward
-    // graph is submitted once; only the scalar objective and final parameter
+    // Validate device-resident reverse-mode differentiation independently.
+    // The graph is submitted once; only the scalar objective and final parameter
     // gradients are read back for comparison with the CPU reference.
     const graph = new GpuAutogradGraph(backend);
     try {
@@ -582,17 +671,17 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       const weightValues = Float32Array.of(0.3, 0.8, -0.2, 0.5, 0.9, -0.6);
       const gammaValues = Float32Array.of(1.1, 0.9);
       const betaValues = Float32Array.of(0.05, -0.1);
-      const gpuX = await graph.upload(xValues, [2, 3], true, 'p9-autograd-input');
-      const gpuWeight = await graph.upload(weightValues, [3, 2], true, 'p9-autograd-weight');
-      const gpuGamma = await graph.upload(gammaValues, [2], true, 'p9-autograd-gamma');
-      const gpuBeta = await graph.upload(betaValues, [2], true, 'p9-autograd-beta');
+      const gpuX = await graph.upload(xValues, [2, 3], true, 'autograd-input');
+      const gpuWeight = await graph.upload(weightValues, [3, 2], true, 'autograd-weight');
+      const gpuGamma = await graph.upload(gammaValues, [2], true, 'autograd-gamma');
+      const gpuBeta = await graph.upload(betaValues, [2], true, 'autograd-beta');
       const projected = await graph.matmul(gpuX, gpuWeight);
       const activated = await graph.gelu(projected);
       const normalized = await graph.layerNorm(activated, gpuGamma, gpuBeta);
       const squared = await graph.multiply(normalized, normalized);
       const loss = await graph.sum(squared);
       await graph.backward(loss);
-      graph.commit('p9-device-autograd-forward-backward');
+      graph.commit('device-autograd-forward-backward');
 
       const gpuLoss = await graph.read(loss);
       const gpuXGradient = await graph.readGradient(gpuX);
@@ -608,16 +697,18 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       const cpuLoss = cpuNormalized.mul(cpuNormalized).sum();
       cpuLoss.backward();
 
-      assertClose(gpuLoss, cpuLoss.data, 3e-4, 'P9 GPU autograd loss');
-      assertClose(gpuXGradient, cpuX.grad!, 5e-4, 'P9 GPU input gradient');
-      assertClose(gpuWeightGradient, cpuWeight.grad!, 5e-4, 'P9 GPU weight gradient');
-      assertClose(gpuGammaGradient, cpuGamma.grad!, 5e-4, 'P9 GPU LayerNorm gamma gradient');
-      assertClose(gpuBetaGradient, cpuBeta.grad!, 5e-4, 'P9 GPU LayerNorm beta gradient');
+      assertClose(gpuLoss, cpuLoss.data, 3e-4, 'GPU autograd loss');
+      assertClose(gpuXGradient, cpuX.grad!, 5e-4, 'GPU input gradient');
+      assertClose(gpuWeightGradient, cpuWeight.grad!, 5e-4, 'GPU weight gradient');
+      assertClose(gpuGammaGradient, cpuGamma.grad!, 5e-4, 'GPU LayerNorm gamma gradient');
+      assertClose(gpuBetaGradient, cpuBeta.grad!, 5e-4, 'GPU LayerNorm beta gradient');
     } finally {
       await graph.dispose();
     }
     checks.push('GPU-resident reverse-mode autograd: matmul, GELU, LayerNorm, gradient accumulation and scalar loss');
 
+    await trainer.disposeWebGPUState(backend);
+    if (resumedTrainer !== undefined) await resumedTrainer.disposeWebGPUState(backend);
     if (backend.bufferPool.leasedCount !== 0) {
       throw new Error(`GPU buffer leak: ${backend.bufferPool.leasedCount} buffers remain leased`);
     }

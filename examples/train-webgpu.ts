@@ -65,9 +65,13 @@ export async function trainRustAsyncInBrowser(
       validationBefore,
       validationAfter,
       checkpoint,
-      dispose: () => backend.dispose(),
+      dispose: async () => {
+        await trainer.disposeWebGPUState(backend);
+        await backend.dispose();
+      },
     };
   } catch (error) {
+    await trainer.disposeWebGPUState(backend).catch(() => undefined);
     await backend.dispose();
     throw error;
   }

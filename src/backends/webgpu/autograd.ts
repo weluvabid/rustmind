@@ -5,6 +5,33 @@ export interface GpuAutogradBackend {
   createCommandBatch(): WebGPUCommandBatch;
   createGpuTensor(data: Float32Array, shape: readonly number[], label?: string): GpuTensor;
   readGpuTensor(tensor: GpuTensor): Promise<Float32Array>;
+  globalGradientNormDevice?(gradients: readonly GpuTensor[]): Promise<number>;
+}
+
+export interface GpuAdamWDeviceEntry {
+  readonly name: string;
+  readonly parameter: GpuTensor;
+  readonly gradient: GpuTensor;
+  readonly firstMoment: GpuTensor;
+  readonly secondMoment: GpuTensor;
+}
+
+export interface GpuAdamWDeviceOptions {
+  readonly step: number;
+  readonly learningRate: number;
+  readonly beta1: number;
+  readonly beta2: number;
+  readonly epsilon: number;
+  readonly weightDecay: number;
+  readonly clipScale: number;
+}
+
+export interface GpuTrainingBackend extends GpuAutogradBackend {
+  globalGradientNormDevice(gradients: readonly GpuTensor[]): Promise<number>;
+  adamwStepDevice(
+    entries: readonly GpuAdamWDeviceEntry[],
+    options: GpuAdamWDeviceOptions,
+  ): Promise<void>;
 }
 
 type BackwardOperation = (gradient: GpuTensor) => Promise<void>;
@@ -364,6 +391,15 @@ export class GpuAutogradGraph {
     if (value.grad === undefined) throw new Error('GPU value has no gradient');
     if (this.state !== 'committed') throw new Error('GPU autograd graph must be committed before readback');
     return this.backend.readGpuTensor(value.grad);
+  }
+
+  /** Transfers a gradient tensor out of this graph so a later GPU pass can consume it. */
+  detachGradient(value: GpuValue): GpuTensor {
+    this.assertBelongs(value);
+    if (this.state !== 'committed') throw new Error('GPU autograd graph must be committed before detaching gradients');
+    if (value.grad === undefined) throw new Error('GPU value has no gradient');
+    this.ownedTensors.delete(value.grad);
+    return value.grad;
   }
 
   async dispose(): Promise<void> {

@@ -1,0 +1,56 @@
+{
+  "experiment": "rust-async-cpu-training",
+  "environment": {
+    "node": "v22.16.0",
+    "platform": "linux",
+    "architecture": "x64"
+  },
+  "seed": 20261129,
+  "model": {
+    "vocabSize": 260,
+    "dModel": 32,
+    "numLayers": 2,
+    "numHeads": 4,
+    "contextLength": 64,
+    "ffnDim": 128,
+    "layerNormEpsilon": 0.00001,
+    "parameters": 35840
+  },
+  "trainer": {
+    "batchSize": 2,
+    "sequenceLength": 48,
+    "optimizer": {
+      "learningRate": 0.001,
+      "weightDecay": 0.01,
+      "maxGradientNorm": 1
+    },
+    "seed": 20261129
+  },
+  "corpus": {
+    "trainingDocuments": 28,
+    "validationDocuments": 8,
+    "trainingTokens": 15150,
+    "validationTokens": 4513
+  },
+  "training": {
+    "completedSteps": 250,
+    "elapsedMilliseconds": 15012.521963,
+    "stepsPerSecond": 16.65276497953857,
+    "meanLossLast20Steps": 3.0312201023101806,
+    "lastStep": {
+      "step": 250,
+      "loss": 3.137082815170288,
+      "gradientNorm": 1.0831005493832815,
+      "clipScale": 0.9232753141611836
+    }
+  },
+  "validationBefore": {
+    "loss": 5.612930774688721,
+    "perplexity": 273.9459364487799
+  },
+  "validationAfter": {
+    "loss": 2.9903494715690613,
+    "perplexity": 19.892633186691334
+  },
+  "checkpointBytes": 436582
+}

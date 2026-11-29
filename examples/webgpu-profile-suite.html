@@ -16,11 +16,11 @@
 <body>
   <main>
     <h1>RustMind complete WebGPU profiling suite</h1>
-    <p>The complete workload matrix runs in a dedicated worker so synchronous CPU training and GPU waits do not block this page. It is intentionally a long-running diagnostic. Progress is reported after each workload; cancel terminates the worker immediately.</p>
+    <p>The CPU/WebGPU workload matrix and device-resident training profiles run in a dedicated worker so synchronous CPU training and GPU waits do not block this page. It is intentionally a long-running diagnostic. Progress is reported after each workload; cancel terminates the worker immediately.</p>
     <button id="run" type="button">Run complete profile</button>
     <button id="cancel" type="button" disabled>Cancel</button>
     <p id="status" role="status" aria-live="polite">Ready</p>
-    <progress id="progress" value="0" max="17" aria-label="Completed profiling workloads"></progress>
+    <progress id="progress" value="0" max="20" aria-label="Completed profiling workloads"></progress>
     <pre id="report">No report yet.</pre>
   </main>
   <script type="module">
@@ -67,7 +67,7 @@
       output.textContent = 'Waiting for the profiling worker…';
       status.dataset.state = '';
       status.textContent = 'Starting worker…';
-      progress.max = 17;
+      progress.max = 20;
       progress.value = 0;
       runButton.disabled = true;
       cancelButton.disabled = false;

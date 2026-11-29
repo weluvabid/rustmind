@@ -17,7 +17,8 @@
     "check": "pnpm typecheck && pnpm test && pnpm corpus:audit",
     "prepare": "sh ./scripts/install-hooks.sh",
     "precommit": "pnpm check",
-    "corpus:audit": "tsx scripts/audit-corpus.ts"
+    "corpus:audit": "tsx scripts/audit-corpus.ts",
+    "experiment:cpu": "tsx examples/train-cpu.ts"
   },
   "dependencies": {
     "@webgpu/types": "0.1.64"

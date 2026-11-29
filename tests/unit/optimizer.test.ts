@@ -299,3 +299,17 @@ test('AdamW rejects invalid checkpoint moments without replacing current state',
   assert.throws(() => optimizer.loadState(invalid, [{ name: 'weight', tensor: parameter }]), /non-finite optimizer state/i);
   assert.deepEqual(optimizer.getState(), before);
 });
+
+test('device AdamW step preparation computes clipping and commits only sequential steps', () => {
+  const optimizer = new AdamW({ learningRate: 0.001, maxGradientNorm: 2 });
+  const prepared = optimizer.prepareDeviceStep(4);
+
+  assert.equal(prepared.step, 1);
+  assert.equal(prepared.gradientNorm, 4);
+  assert.equal(prepared.clipScale, 0.5);
+  assert.equal(optimizer.stepNumber, 0);
+  assert.throws(() => optimizer.commitDeviceStep(2), /next sequential step/);
+  optimizer.commitDeviceStep(1);
+  assert.equal(optimizer.stepNumber, 1);
+  assert.throws(() => optimizer.prepareDeviceStep(Number.NaN), /finite/);
+});

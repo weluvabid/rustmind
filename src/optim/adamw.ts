@@ -215,15 +215,33 @@ export class AdamW {
     return { gradientNorm, clipScale };
   }
 
+  prepareDeviceStep(gradientNorm: number): { step: number; gradientNorm: number; clipScale: number } {
+    if (!Number.isFinite(gradientNorm) || gradientNorm < 0) {
+      throw new RangeError('Global gradient norm must be finite and non-negative');
+    }
+    if (this.learningRate * this.weightDecay > 1) {
+      throw new RangeError('learningRate * weightDecay must not exceed 1');
+    }
+    const clipScale = this.maxGradientNorm === undefined || gradientNorm <= this.maxGradientNorm
+      ? 1
+      : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
+    return { step: this.stepCount + 1, gradientNorm, clipScale };
+  }
+
+  commitDeviceStep(step: number): void {
+    if (!Number.isSafeInteger(step) || step !== this.stepCount + 1) {
+      throw new RangeError('Device optimizer step is not the next sequential step');
+    }
+    this.stepCount = step;
+  }
+
   async stepWebGPU(
     parameters: readonly NamedParameter[],
     backend: AdamWBackend,
   ): Promise<{ gradientNorm: number; clipScale: number }> {
-    // The current Transformer/autograd path keeps parameters and gradients in CPU
-    // Float32Arrays. Sending an already-computed AdamW update to WebGPU only to
-    // read the parameters back adds transfers and synchronization without moving
-    // canonical state to the device. Keep the update host-resident until the
-    // training graph itself has persistent device-resident parameters/gradients.
+    // Array-backed callers keep canonical parameters and optimizer moments on
+    // the host. The persistent WebGPU training path uses GpuTrainingBackend's
+    // device-tensor update operation instead of this compatibility method.
     if (backend.optimizerStateLocation === 'host') {
       return this.step(parameters);
     }
