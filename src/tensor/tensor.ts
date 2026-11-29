@@ -15,6 +15,17 @@ export type AsyncBackwardFunction = (gradient: Float32Array) => Promise<void>;
 export interface AsyncMathBackend {
   matmul(left: Float32Array, right: Float32Array, rows: number, inner: number, columns: number): Promise<Float32Array>;
   batchedMatmul(left: Float32Array, right: Float32Array, batchCount: number, rows: number, inner: number, columns: number): Promise<Float32Array>;
+  /** Optional batched matmul where the right operand has a fixed row/batch stride. */
+  batchedMatmulRightStrided?(
+    left: Float32Array,
+    right: Float32Array,
+    batchCount: number,
+    rows: number,
+    inner: number,
+    columns: number,
+    rightRowStride: number,
+    rightBatchStride: number,
+  ): Promise<Float32Array>;
   softmax(input: Float32Array, rows: number, width: number): Promise<Float32Array>;
   gelu(input: Float32Array): Promise<Float32Array>;
   layerNorm(input: Float32Array, gamma: Float32Array, beta: Float32Array, rows: number, width: number, epsilon?: number): Promise<Float32Array>;

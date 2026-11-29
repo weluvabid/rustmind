@@ -5,6 +5,7 @@ import { Transformer } from '../src/nn/transformer.js';
 import { TokenDataset } from '../src/dataset/token-dataset.js';
 import { Trainer } from '../src/training/trainer.js';
 import { Generator } from '../src/inference/generator.js';
+import { WebGPUResidentDecoder } from '../src/inference/webgpu-resident.js';
 
 export interface WebGPUSmokeReport {
   readonly status: 'passed';
@@ -130,6 +131,12 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
         new Float32Array(2),
         { step: 1, learningRate: 0.001 },
       ),
+      backend.adamwApply(
+        Float32Array.of(1, -1),
+        Float32Array.of(0.02, -0.03),
+        Float32Array.of(0.00004, 0.00009),
+        { step: 1, learningRate: 0.001 },
+      ),
     ]));
     assertClose(firstUse[0], new Tensor([1, 2, 3, 4], [2, 2])
       .matmul(new Tensor([5, 6, 7, 8], [2, 2])).data, 2e-4, 'first-use matmul');
@@ -145,6 +152,7 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     const firstUseReferenceOptimizer = new AdamW({ learningRate: 0.001 });
     firstUseReferenceOptimizer.step([{ name: 'weight', tensor: firstUseReferenceParameter }]);
     assertClose(firstUse[4].parameters, firstUseReferenceParameter.data, 2e-5, 'first-use AdamW');
+    assertClose(firstUse[5], firstUseReferenceParameter.data, 2e-5, 'first-use AdamW parameter-only apply');
     checks.push('concurrent first-use pipeline creation across all kernels');
 
     // Odd dimensions exercise tile and workgroup bounds rather than only aligned cases.
@@ -171,6 +179,44 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     ));
     assertClose(batchProduct, batchExpected.data, 5e-4, 'batched matmul');
     checks.push('batched matmul');
+
+    // Fixed-capacity KV storage uses padded row/batch strides. Verify that
+    // inactive capacity slots are skipped by the same tiled GPU kernel.
+    const stridedBatchCount = 2;
+    const stridedRows = 2;
+    const stridedInner = 3;
+    const stridedColumns = 2;
+    const stridedRowStride = 5;
+    const stridedBatchStride = stridedInner * stridedRowStride;
+    const stridedLeft = Float32Array.from(
+      { length: stridedBatchCount * stridedRows * stridedInner },
+      (_, index) => Math.sin(index * 0.17),
+    );
+    const stridedRight = new Float32Array(stridedBatchCount * stridedBatchStride);
+    const compactRight = new Float32Array(stridedBatchCount * stridedInner * stridedColumns);
+    for (let batch = 0; batch < stridedBatchCount; batch += 1) {
+      for (let row = 0; row < stridedInner; row += 1) {
+        for (let column = 0; column < stridedColumns; column += 1) {
+          const value = Math.cos((batch * 13 + row * 3 + column) * 0.19);
+          stridedRight[batch * stridedBatchStride + row * stridedRowStride + column] = value;
+          compactRight[(batch * stridedInner + row) * stridedColumns + column] = value;
+        }
+      }
+    }
+    const stridedExpected = new Tensor(stridedLeft, [stridedBatchCount, stridedRows, stridedInner])
+      .matmul(new Tensor(compactRight, [stridedBatchCount, stridedInner, stridedColumns]));
+    const stridedProduct = await timed(timings, 'stridedBatchedMatmul', () => backend.batchedMatmulRightStrided(
+      stridedLeft,
+      stridedRight,
+      stridedBatchCount,
+      stridedRows,
+      stridedInner,
+      stridedColumns,
+      stridedRowStride,
+      stridedBatchStride,
+    ));
+    assertClose(stridedProduct, stridedExpected.data, 5e-4, 'strided batched matmul');
+    checks.push('strided batched matmul for fixed-capacity KV cache');
 
     // Widths around the 256-lane workgroup boundary catch reduction indexing errors.
     for (const width of [1, 255, 256, 257, 513]) {
@@ -317,6 +363,47 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     }
     checks.push('Transformer CPU/GPU forward parity and one GPU training step');
 
+    // Validate the full resident prompt-prefill and incremental decode logits,
+    // not merely their sampled token IDs. This covers the new embedding,
+    // causal-softmax, QKV cache-write, head-merge and last-row kernels.
+    const residentDecoder = await WebGPUResidentDecoder.create(model, backend);
+    try {
+      const residentPrefillLogits = await timed(
+        timings,
+        'transformerGpuResidentPrefill',
+        () => residentDecoder.prefill(tokens),
+      );
+      const promptReference = await model.forwardAsync(tokens, {
+        batchSize: 1,
+        sequenceLength: tokens.length,
+        trackGradients: false,
+      }, backend);
+      const promptReferenceLogits = promptReference.data.subarray(
+        promptReference.data.length - model.config.vocabSize,
+      );
+      assertClose(residentPrefillLogits, promptReferenceLogits, 2e-3, 'GPU-resident prompt prefill logits');
+
+      const nextToken = 91;
+      const residentDecodeLogits = await timed(
+        timings,
+        'transformerGpuResidentDecode',
+        () => residentDecoder.decode(nextToken, tokens.length),
+      );
+      const extendedTokens = Int32Array.from([...tokens, nextToken]);
+      const extendedReference = await model.forwardAsync(extendedTokens, {
+        batchSize: 1,
+        sequenceLength: extendedTokens.length,
+        trackGradients: false,
+      }, backend);
+      const expectedDecodeLogits = extendedReference.data.subarray(
+        extendedReference.data.length - model.config.vocabSize,
+      );
+      assertClose(residentDecodeLogits, expectedDecodeLogits, 2e-3, 'GPU-resident incremental decode logits');
+    } finally {
+      await residentDecoder.dispose();
+    }
+    checks.push('GPU-resident prefill and incremental decode logits match full-context WebGPU reference');
+
     // Measure steady-state incremental inference before the context window
     // fills. The uncached WebGPU generator is the token-for-token reference.
     const generator = new Generator(model);
@@ -341,7 +428,7 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       || referenceGeneration.tokenIds.some((token, index) => token !== cachedGeneration.tokenIds[index])) {
       throw new Error('Cached WebGPU generation diverged from the uncached reference');
     }
-    checks.push('incremental WebGPU KV-cache generation parity without context rollover');
+    checks.push('GPU-resident incremental KV-cache generation parity without context rollover');
 
     // Keep rollover correctness separate from the steady-state performance
     // measurement: learned absolute positions require cache reconstruction
@@ -353,7 +440,7 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       || rolloverReference.tokenIds.some((token, index) => token !== rolloverCached.tokenIds[index])) {
       throw new Error('Cached WebGPU generation diverged after context-window rollover');
     }
-    checks.push('incremental WebGPU KV-cache parity across context rollover');
+    checks.push('GPU-resident KV-cache parity across context rollover');
 
     // GPU-resident execution foundation: upload once, encode dependent operations
     // into one command buffer, and read back only the final result.

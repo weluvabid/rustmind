@@ -45,10 +45,73 @@ test('WebGPU AdamW stages updates and leaves parameters untouched on invalid out
 
   await assert.rejects(
     optimizer.stepWebGPU([{ name: 'weight', tensor: parameter }], backend),
-    /non-finite parameters/,
+    /non-finite parameter/,
   );
   assert.deepEqual([...parameter.data], [1, -2]);
   assert.equal(optimizer.getState().step, 0);
+});
+
+test('WebGPU AdamW parameter-only path computes CPU-canonical moments and updates state atomically', async () => {
+  const parameter = new Tensor([1, -2], [2], { requiresGrad: true });
+  parameter.grad = Float32Array.of(0.2, -0.3);
+  const optimizer = new AdamW({ learningRate: 0.001, weightDecay: 0 });
+  let calls = 0;
+  const backend = {
+    async adamw() {
+      throw new Error('legacy three-readback path must not run');
+    },
+    async adamwApply(
+      parameters: Float32Array,
+      firstMoment: Float32Array,
+      secondMoment: Float32Array,
+      options: { step: number; learningRate: number; beta1?: number; beta2?: number; epsilon?: number; weightDecay?: number },
+    ) {
+      calls += 1;
+      const beta1 = options.beta1 ?? 0.9;
+      const beta2 = options.beta2 ?? 0.999;
+      const firstCorrection = 1 - beta1 ** options.step;
+      const secondCorrection = 1 - beta2 ** options.step;
+      return Float32Array.from(parameters, (value, index) => {
+        const firstHat = firstMoment[index]! / firstCorrection;
+        const secondHat = secondMoment[index]! / secondCorrection;
+        return value * (1 - options.learningRate * (options.weightDecay ?? 0.01))
+          - options.learningRate * firstHat / (Math.sqrt(secondHat) + (options.epsilon ?? 1e-8));
+      });
+    },
+  };
+
+  await optimizer.stepWebGPU([{ name: 'weight', tensor: parameter }], backend);
+  assert.equal(calls, 1);
+  assert.equal(optimizer.stepNumber, 1);
+  const state = optimizer.getState().parameters[0]!;
+  assert.ok(Math.abs(state.firstMoment[0]! - 0.02) < 1e-8);
+  assert.ok(Math.abs(state.firstMoment[1]! + 0.03) < 2e-8);
+  assert.ok(Math.abs(state.secondMoment[0]! - 0.00004) < 1e-9);
+  assert.ok(Math.abs(state.secondMoment[1]! - 0.00009) < 2e-9);
+  assert.ok(parameter.data[0]! < 1);
+  assert.ok(parameter.data[1]! > -2);
+});
+
+test('WebGPU AdamW parameter-only path does not commit moments or parameters on failed readback', async () => {
+  const parameter = new Tensor([1], [1], { requiresGrad: true });
+  parameter.grad = Float32Array.of(0.5);
+  const optimizer = new AdamW({ learningRate: 0.001, weightDecay: 0 });
+  const before = optimizer.getState();
+  const backend = {
+    async adamw() {
+      throw new Error('unexpected fallback');
+    },
+    async adamwApply() {
+      return Float32Array.of(Number.NaN);
+    },
+  };
+
+  await assert.rejects(
+    optimizer.stepWebGPU([{ name: 'weight', tensor: parameter }], backend),
+    /non-finite parameter/,
+  );
+  assert.equal(parameter.data[0], 1);
+  assert.deepEqual(optimizer.getState(), before);
 });
 
 test('AdamW matches an independent two-step reference calculation', () => {

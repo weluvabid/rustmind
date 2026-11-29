@@ -23,6 +23,13 @@ export interface AdamWBackend {
     secondMoment: Float32Array,
     options: { step: number; learningRate: number; beta1?: number; beta2?: number; epsilon?: number; weightDecay?: number },
   ): Promise<{ parameters: Float32Array; firstMoment: Float32Array; secondMoment: Float32Array }> ;
+  /** Optimized path: moments are prepared by the CPU reference and only parameters are read back. */
+  adamwApply?(
+    parameters: Float32Array,
+    firstMoment: Float32Array,
+    secondMoment: Float32Array,
+    options: { step: number; learningRate: number; beta1?: number; beta2?: number; epsilon?: number; weightDecay?: number },
+  ): Promise<Float32Array>;
 }
 
 export interface AdamWState {
@@ -268,9 +275,12 @@ export class AdamW {
       : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
     const nextStep = this.stepCount + 1;
     const flatParameters = new Float32Array(totalSize);
-    const flatGradients = new Float32Array(totalSize);
-    const flatFirstMoment = new Float32Array(totalSize);
-    const flatSecondMoment = new Float32Array(totalSize);
+    const optimizedApply = backend.adamwApply !== undefined;
+    const flatGradients = optimizedApply ? undefined : new Float32Array(totalSize);
+    const flatFirstMoment = optimizedApply ? undefined : new Float32Array(totalSize);
+    const flatSecondMoment = optimizedApply ? undefined : new Float32Array(totalSize);
+    const nextFirstMoment = new Float32Array(totalSize);
+    const nextSecondMoment = new Float32Array(totalSize);
     const offsets: { name: string; tensor: NamedParameter['tensor']; start: number; end: number }[] = [];
     let offset = 0;
 
@@ -286,54 +296,90 @@ export class AdamW {
       flatParameters.set(entry.tensor.data, offset);
 
       for (let index = 0; index < entry.tensor.size; index += 1) {
-        flatGradients[offset + index] = entry.gradient[index]! * clipScale;
-        flatFirstMoment[offset + index] = previous?.first[index] ?? 0;
-        flatSecondMoment[offset + index] = previous?.second[index] ?? 0;
+        const gradient = entry.gradient[index]! * clipScale;
+        const previousFirst = previous?.first[index] ?? 0;
+        const previousSecond = previous?.second[index] ?? 0;
+        const first = this.beta1 * previousFirst + (1 - this.beta1) * gradient;
+        const second = this.beta2 * previousSecond + (1 - this.beta2) * gradient * gradient;
+
+        if (!Number.isFinite(first) || !Number.isFinite(second)) {
+          throw new RangeError(`AdamW produced non-finite moments for ${entry.name} at ${index}`);
+        }
+
+        nextFirstMoment[offset + index] = first;
+        nextSecondMoment[offset + index] = second;
+        if (!optimizedApply) {
+          flatGradients![offset + index] = gradient;
+          flatFirstMoment![offset + index] = previousFirst;
+          flatSecondMoment![offset + index] = previousSecond;
+        }
       }
 
       offsets.push({ name: entry.name, tensor: entry.tensor, start: offset, end });
       offset = end;
     }
 
-    const updated = await backend.adamw(
-      flatParameters,
-      flatGradients,
-      flatFirstMoment,
-      flatSecondMoment,
-      {
-        step: nextStep,
-        learningRate: this.learningRate,
-        beta1: this.beta1,
-        beta2: this.beta2,
-        epsilon: this.epsilon,
-        weightDecay: this.weightDecay,
-      },
-    );
+    const options = {
+      step: nextStep,
+      learningRate: this.learningRate,
+      beta1: this.beta1,
+      beta2: this.beta2,
+      epsilon: this.epsilon,
+      weightDecay: this.weightDecay,
+    };
+    let updatedParameters: Float32Array;
+    let committedFirstMoment = nextFirstMoment;
+    let committedSecondMoment = nextSecondMoment;
 
-    if (updated.parameters.length !== totalSize
-      || updated.firstMoment.length !== totalSize
-      || updated.secondMoment.length !== totalSize) {
-      throw new RangeError('GPU AdamW returned arrays with invalid lengths');
+    if (optimizedApply) {
+      updatedParameters = await backend.adamwApply!(
+        flatParameters, nextFirstMoment, nextSecondMoment, options,
+      );
+    } else {
+      const updated = await backend.adamw(
+        flatParameters,
+        flatGradients!,
+        flatFirstMoment!,
+        flatSecondMoment!,
+        options,
+      );
+      if (updated.parameters.length !== totalSize
+        || updated.firstMoment.length !== totalSize
+        || updated.secondMoment.length !== totalSize) {
+        throw new RangeError('GPU AdamW returned arrays with invalid lengths');
+      }
+      committedFirstMoment = updated.firstMoment;
+      committedSecondMoment = updated.secondMoment;
+      updatedParameters = updated.parameters;
     }
 
-    for (const [label, values] of [
-      ['parameters', updated.parameters],
-      ['first moments', updated.firstMoment],
-      ['second moments', updated.secondMoment],
-    ] as const) {
-      for (let index = 0; index < values.length; index += 1) {
-        if (!Number.isFinite(values[index])) {
-          throw new RangeError(`GPU AdamW returned a non-finite ${label} value at ${index}`);
+    if (updatedParameters.length !== totalSize) {
+      throw new RangeError('GPU AdamW returned parameters with an invalid length');
+    }
+    for (let index = 0; index < updatedParameters.length; index += 1) {
+      if (!Number.isFinite(updatedParameters[index])) {
+        throw new RangeError(`GPU AdamW returned a non-finite parameter value at ${index}`);
+      }
+    }
+    if (!optimizedApply) {
+      for (const [label, values] of [
+        ['first moments', committedFirstMoment],
+        ['second moments', committedSecondMoment],
+      ] as const) {
+        for (let index = 0; index < values.length; index += 1) {
+          if (!Number.isFinite(values[index])) {
+            throw new RangeError(`GPU AdamW returned a non-finite ${label} value at ${index}`);
+          }
         }
       }
     }
 
     // Commit only after the complete packed update has passed validation.
     for (const entry of offsets) {
-      entry.tensor.data.set(updated.parameters.subarray(entry.start, entry.end));
+      entry.tensor.data.set(updatedParameters.subarray(entry.start, entry.end));
       this.moments.set(entry.name, {
-        first: updated.firstMoment.slice(entry.start, entry.end),
-        second: updated.secondMoment.slice(entry.start, entry.end),
+        first: committedFirstMoment.slice(entry.start, entry.end),
+        second: committedSecondMoment.slice(entry.start, entry.end),
       });
     }
 

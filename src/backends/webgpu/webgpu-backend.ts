@@ -4,6 +4,7 @@ import { GpuBufferPool } from './buffer-pool.js';
 import { GpuTensor } from './gpu-tensor.js';
 import { WebGPUCommandBatch } from './command-batch.js';
 import {
+  ADAMW_APPLY_SHADER,
   ADAMW_SHADER,
   GELU_SHADER,
   LAYER_NORM_SHADER,
@@ -153,7 +154,11 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
       label,
     );
     try {
+      const uploadStarted = this.onProfileEvent === undefined ? 0 : performance.now();
       this.device.queue.writeBuffer(buffer, 0, toBytes(data));
+      if (this.onProfileEvent !== undefined) this.emitProfile({
+        kind: 'upload', label, durationMilliseconds: performance.now() - uploadStarted, bytes: data.byteLength,
+      });
       let tensor: GpuTensor;
       tensor = new GpuTensor(buffer, shape, this, async (released) => {
         await this.device.queue.onSubmittedWorkDone().catch(() => undefined);
@@ -188,6 +193,7 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
       (commandBuffer, label) => this.submit(commandBuffer, label),
       (tensor) => this.gpuTensors.add(tensor),
       (closedBatch) => this.commandBatches.delete(closedBatch),
+      this.onProfileEvent === undefined ? undefined : (event) => this.emitProfile(event),
     );
     this.commandBatches.add(batch);
     return batch;
@@ -264,7 +270,9 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
         'matmul-output',
       ));
-      const dimensions = track(this.uniform(new Uint32Array([rows, inner, columns, batchCount])));
+      const dimensions = track(this.uniform(new Uint32Array([
+        rows, inner, columns, batchCount, columns, inner * columns,
+      ])));
       const bindGroup = this.device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
         entries: [
@@ -281,6 +289,71 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
       pass.setBindGroup(0, bindGroup);
       pass.dispatchWorkgroups(Math.ceil(columns / 16), Math.ceil(rows / 16), batchCount);
       this.finishComputePass(encoder, pass, 'matmul', compute, output);
+      return this.read(output, batchCount * rows * columns);
+    });
+  }
+
+  /**
+   * Batched matmul with a padded/strided right operand. The left operand and
+   * output are contiguous; the right operand uses fixed row and batch strides.
+   * This is used by fixed-capacity KV caches so extending a sequence does not
+   * require reallocating and repacking every previous key/value vector.
+   */
+  async batchedMatmulRightStrided(
+    left: Float32Array,
+    right: Float32Array,
+    batchCount: number,
+    rows: number,
+    inner: number,
+    columns: number,
+    rightRowStride: number,
+    rightBatchStride: number,
+  ): Promise<Float32Array> {
+    this.assertUsable();
+    assertPositiveInteger('batchCount', batchCount);
+    assertPositiveInteger('rows', rows);
+    assertPositiveInteger('inner', inner);
+    assertPositiveInteger('columns', columns);
+    assertPositiveInteger('rightRowStride', rightRowStride);
+    assertPositiveInteger('rightBatchStride', rightBatchStride);
+
+    if (rightRowStride < columns || rightBatchStride < inner * rightRowStride
+      || left.length !== batchCount * rows * inner
+      || right.length !== batchCount * rightBatchStride) {
+      throw new RangeError('Strided batched matmul input lengths or strides are inconsistent');
+    }
+
+    assertFiniteArray(left, 'strided matmul left input');
+    assertFiniteArray(right, 'strided matmul right input');
+    const pipeline = await this.pipeline('matmul', MATMUL_SHADER);
+    this.assertUsable();
+
+    return this.withBuffers(async (track) => {
+      const leftBuffer = track(this.upload(left, 'strided-matmul-left'));
+      const rightBuffer = track(this.upload(right, 'strided-matmul-right'));
+      const output = track(this.acquireBuffer(
+        batchCount * rows * columns * Float32Array.BYTES_PER_ELEMENT,
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+        'strided-matmul-output',
+      ));
+      const dimensions = track(this.uniform(new Uint32Array([
+        rows, inner, columns, batchCount, rightRowStride, rightBatchStride,
+      ])));
+      const bindGroup = this.device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: leftBuffer } },
+          { binding: 1, resource: { buffer: rightBuffer } },
+          { binding: 2, resource: { buffer: output } },
+          { binding: 3, resource: { buffer: dimensions } },
+        ],
+      });
+      const encoder = this.device.createCommandEncoder({ label: 'strided-matmul-encoder' });
+      const compute = this.beginComputePass(encoder, 'matmul');
+      compute.pass.setPipeline(pipeline);
+      compute.pass.setBindGroup(0, bindGroup);
+      compute.pass.dispatchWorkgroups(Math.ceil(columns / 16), Math.ceil(rows / 16), batchCount);
+      this.finishComputePass(encoder, compute.pass, 'matmul', compute, output);
       return this.read(output, batchCount * rows * columns);
     });
   }
@@ -510,6 +583,80 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
         firstMoment: updatedFirst,
         secondMoment: updatedSecond,
       };
+    });
+  }
+
+  /**
+   * Applies parameter updates from already-computed next moments. Keeping the
+   * optimizer moments CPU-canonical avoids reading two full model-sized arrays
+   * back from the GPU after every step; only updated parameters cross back.
+   */
+  async adamwApply(
+    parameters: Float32Array,
+    firstMoment: Float32Array,
+    secondMoment: Float32Array,
+    options: GpuAdamWOptions,
+  ): Promise<Float32Array> {
+    this.assertUsable();
+    const length = parameters.length;
+    if (length === 0 || firstMoment.length !== length || secondMoment.length !== length) {
+      throw new RangeError('AdamW parameter and moment arrays must have the same non-zero length');
+    }
+    if (!Number.isSafeInteger(options.step) || options.step <= 0) {
+      throw new RangeError('AdamW step must be a positive integer');
+    }
+
+    const beta1 = options.beta1 ?? 0.9;
+    const beta2 = options.beta2 ?? 0.999;
+    const epsilon = options.epsilon ?? 1e-8;
+    const weightDecay = options.weightDecay ?? 0.01;
+    if (!Number.isFinite(options.learningRate) || options.learningRate <= 0
+      || !Number.isFinite(beta1) || beta1 < 0 || beta1 >= 1
+      || !Number.isFinite(beta2) || beta2 < 0 || beta2 >= 1
+      || !Number.isFinite(epsilon) || epsilon <= 0
+      || !Number.isFinite(weightDecay) || weightDecay < 0
+      || options.learningRate * weightDecay > 1) {
+      throw new RangeError('Invalid AdamW hyperparameters');
+    }
+    assertFiniteArray(parameters, 'AdamW parameters');
+    assertFiniteArray(firstMoment, 'AdamW first moments');
+    assertFiniteArray(secondMoment, 'AdamW second moments');
+
+    const pipeline = await this.pipeline('adamwApply', ADAMW_APPLY_SHADER);
+    this.assertUsable();
+    return this.withBuffers(async (track) => {
+      const parameterBuffer = track(this.upload(
+        parameters, 'adamw-apply-parameters', GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+      ));
+      const firstBuffer = track(this.upload(firstMoment, 'adamw-apply-first-moment'));
+      const secondBuffer = track(this.upload(secondMoment, 'adamw-apply-second-moment'));
+      const dimensionBytes = new ArrayBuffer(32);
+      const dimensions = new DataView(dimensionBytes);
+      dimensions.setUint32(0, length, true);
+      dimensions.setUint32(4, options.step, true);
+      dimensions.setFloat32(8, options.learningRate, true);
+      dimensions.setFloat32(12, beta1, true);
+      dimensions.setFloat32(16, beta2, true);
+      dimensions.setFloat32(20, epsilon, true);
+      dimensions.setFloat32(24, weightDecay, true);
+      dimensions.setFloat32(28, 0, true);
+      const uniform = track(this.uniform(new Uint8Array(dimensionBytes)));
+      const bindGroup = this.device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: parameterBuffer } },
+          { binding: 1, resource: { buffer: firstBuffer } },
+          { binding: 2, resource: { buffer: secondBuffer } },
+          { binding: 3, resource: { buffer: uniform } },
+        ],
+      });
+      const encoder = this.device.createCommandEncoder({ label: 'adamw-apply-encoder' });
+      const compute = this.beginComputePass(encoder, 'adamwApply');
+      compute.pass.setPipeline(pipeline);
+      compute.pass.setBindGroup(0, bindGroup);
+      compute.pass.dispatchWorkgroups(Math.ceil(length / 256));
+      this.finishComputePass(encoder, compute.pass, 'adamwApply', compute, parameterBuffer);
+      return this.read(parameterBuffer, length);
     });
   }
 

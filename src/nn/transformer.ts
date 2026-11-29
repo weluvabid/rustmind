@@ -32,57 +32,149 @@ export interface ForwardOptions {
 /** Per-layer attention keys and values for single-token autoregressive inference. */
 export interface TransformerKVCache {
   length: number;
+  /** Capacity shared by every layer; storage uses this fixed stride. */
+  capacity: number;
   readonly layers: { key: Float32Array; value: Float32Array }[];
 }
 
-function appendKey(
-  previous: Float32Array,
-  current: Float32Array,
+interface KVCacheStorage {
+  readonly capacity: number;
+  readonly layers: { key: Float32Array; value: Float32Array }[];
+}
+
+function reserveKVCache(
+  cache: TransformerKVCache,
+  requiredLength: number,
   heads: number,
   headDimension: number,
-  previousLength: number,
-): Float32Array {
-  const nextLength = previousLength + 1;
-  const output = new Float32Array(heads * headDimension * nextLength);
-
-  for (let head = 0; head < heads; head += 1) {
-    for (let dimension = 0; dimension < headDimension; dimension += 1) {
-      const sourceOffset = (head * headDimension + dimension) * previousLength;
-      const targetOffset = (head * headDimension + dimension) * nextLength;
-
-      if (previousLength > 0) {
-        output.set(previous.subarray(sourceOffset, sourceOffset + previousLength), targetOffset);
-      }
-
-      output[targetOffset + previousLength] = current[head * headDimension + dimension]!;
-    }
+  contextLength: number,
+): KVCacheStorage {
+  if (!Number.isSafeInteger(requiredLength) || requiredLength < 0 || requiredLength > contextLength) {
+    throw new RangeError(`KV cache length must be in [0, ${contextLength}]`);
+  }
+  if (requiredLength <= cache.capacity) {
+    return { capacity: cache.capacity, layers: cache.layers };
   }
 
+  let capacity = Math.min(contextLength, Math.max(8, cache.capacity * 2));
+  while (capacity < requiredLength) {
+    capacity = Math.min(contextLength, capacity * 2);
+  }
+
+  const layers = cache.layers.map((previous) => {
+    const key = new Float32Array(heads * headDimension * capacity);
+    const value = new Float32Array(heads * capacity * headDimension);
+
+    for (let head = 0; head < heads; head += 1) {
+      for (let dimension = 0; dimension < headDimension; dimension += 1) {
+        const sourceOffset = (head * headDimension + dimension) * cache.capacity;
+        const targetOffset = (head * headDimension + dimension) * capacity;
+        key.set(previous.key.subarray(sourceOffset, sourceOffset + cache.length), targetOffset);
+      }
+
+      const sourceOffset = head * cache.capacity * headDimension;
+      const targetOffset = head * capacity * headDimension;
+      value.set(previous.value.subarray(sourceOffset, sourceOffset + cache.length * headDimension), targetOffset);
+    }
+
+    return { key, value };
+  });
+
+  return { capacity, layers };
+}
+
+function writeCurrentKV(
+  layer: { key: Float32Array; value: Float32Array },
+  keyValues: Float32Array,
+  valueValues: Float32Array,
+  heads: number,
+  headDimension: number,
+  capacity: number,
+  position: number,
+): void {
+  for (let head = 0; head < heads; head += 1) {
+    for (let dimension = 0; dimension < headDimension; dimension += 1) {
+      layer.key[(head * headDimension + dimension) * capacity + position] =
+        keyValues[head * headDimension + dimension]!;
+    }
+
+    layer.value.set(
+      valueValues.subarray(head * headDimension, (head + 1) * headDimension),
+      (head * capacity + position) * headDimension,
+    );
+  }
+}
+
+function writeCompactKV(
+  layer: { key: Float32Array; value: Float32Array },
+  keyValues: Float32Array,
+  valueValues: Float32Array,
+  heads: number,
+  headDimension: number,
+  sequenceLength: number,
+  capacity: number,
+): void {
+  for (let head = 0; head < heads; head += 1) {
+    for (let dimension = 0; dimension < headDimension; dimension += 1) {
+      const sourceOffset = (head * headDimension + dimension) * sequenceLength;
+      const targetOffset = (head * headDimension + dimension) * capacity;
+      layer.key.set(keyValues.subarray(sourceOffset, sourceOffset + sequenceLength), targetOffset);
+    }
+
+    const sourceOffset = head * sequenceLength * headDimension;
+    const targetOffset = head * capacity * headDimension;
+    layer.value.set(valueValues.subarray(sourceOffset, sourceOffset + sequenceLength * headDimension), targetOffset);
+  }
+}
+
+function matmulRightStrided(
+  left: Float32Array,
+  right: Float32Array,
+  batchCount: number,
+  rows: number,
+  inner: number,
+  columns: number,
+  rightRowStride: number,
+  rightBatchStride: number,
+): Float32Array {
+  const output = new Float32Array(batchCount * rows * columns);
+  for (let batch = 0; batch < batchCount; batch += 1) {
+    const leftBatch = batch * rows * inner;
+    const rightBatch = batch * rightBatchStride;
+    const outputBatch = batch * rows * columns;
+    for (let row = 0; row < rows; row += 1) {
+      for (let column = 0; column < columns; column += 1) {
+        let sum = 0;
+        for (let index = 0; index < inner; index += 1) {
+          sum += left[leftBatch + row * inner + index]!
+            * right[rightBatch + index * rightRowStride + column]!;
+        }
+        output[outputBatch + row * columns + column] = sum;
+      }
+    }
+  }
   return output;
 }
 
-function appendValue(
-  previous: Float32Array,
-  current: Float32Array,
-  heads: number,
-  headDimension: number,
-  previousLength: number,
-): Float32Array {
-  const output = new Float32Array(heads * (previousLength + 1) * headDimension);
-
-  for (let head = 0; head < heads; head += 1) {
-    const sourceOffset = head * previousLength * headDimension;
-    const targetOffset = head * (previousLength + 1) * headDimension;
-
-    if (previousLength > 0) {
-      output.set(previous.subarray(sourceOffset, sourceOffset + previousLength * headDimension), targetOffset);
-    }
-
-    output.set(current.subarray(head * headDimension, (head + 1) * headDimension),
-      targetOffset + previousLength * headDimension);
+async function matmulRightStridedAsync(
+  left: Float32Array,
+  right: Float32Array,
+  batchCount: number,
+  rows: number,
+  inner: number,
+  columns: number,
+  rightRowStride: number,
+  rightBatchStride: number,
+  backend: AsyncMathBackend,
+): Promise<Float32Array> {
+  if (backend.batchedMatmulRightStrided !== undefined) {
+    return backend.batchedMatmulRightStrided(
+      left, right, batchCount, rows, inner, columns, rightRowStride, rightBatchStride,
+    );
   }
-
-  return output;
+  return matmulRightStrided(
+    left, right, batchCount, rows, inner, columns, rightRowStride, rightBatchStride,
+  );
 }
 
 function initializeLinear(
@@ -134,17 +226,18 @@ function validateKVCache(
   headDimension: number,
   contextLength: number,
 ): void {
-  if (!Number.isSafeInteger(cache.length) || cache.length < 0 || cache.length >= contextLength
+  if (!Number.isSafeInteger(cache.length) || cache.length < 0 || cache.length > contextLength
+    || !Number.isSafeInteger(cache.capacity) || cache.capacity < cache.length
+    || cache.capacity > contextLength
     || cache.layers.length !== layerCount) {
     throw new RangeError('Invalid or full Transformer KV cache');
   }
 
-  const expectedKeyLength = heads * headDimension * cache.length;
-  const expectedValueLength = expectedKeyLength;
+  const expectedStorageLength = heads * headDimension * cache.capacity;
 
   for (const [index, layer] of cache.layers.entries()) {
     if (!(layer.key instanceof Float32Array) || !(layer.value instanceof Float32Array)
-      || layer.key.length !== expectedKeyLength || layer.value.length !== expectedValueLength) {
+      || layer.key.length !== expectedStorageLength || layer.value.length !== expectedStorageLength) {
       throw new RangeError(`Invalid KV cache storage for layer ${index}`);
     }
   }
@@ -386,6 +479,7 @@ export class Transformer {
   createKVCache(): TransformerKVCache {
     const cache: TransformerKVCache = {
       length: 0,
+      capacity: 0,
       layers: this.blocks.map(() => ({ key: new Float32Array(0), value: new Float32Array(0) })),
     };
     this.kvCaches.add(cache);
@@ -423,6 +517,7 @@ export class Transformer {
       }
     }
 
+    const reserved = reserveKVCache(cache, sequenceLength, numHeads, dModel / numHeads, contextLength);
     this.activeKVCacheUpdates.add(cache);
     try {
       const embeddedTokens = Tensor.embedding(this.tokenEmbedding, tokenIds, [1, sequenceLength]).detach();
@@ -431,9 +526,8 @@ export class Transformer {
       let hidden = embeddedTokens.add(embeddedPositions);
       const headDimension = dModel / numHeads;
       const mask = this.getCausalMask(sequenceLength);
-      const staged: { key: Float32Array; value: Float32Array }[] = [];
-
-      for (const block of this.blocks) {
+      for (let layer = 0; layer < this.blocks.length; layer += 1) {
+        const block = this.blocks[layer]!;
         const normalized = await hidden.layerNormAsync(
           block.attentionNorm.gamma, block.attentionNorm.beta, backend, layerNormEpsilon, false,
         );
@@ -462,7 +556,10 @@ export class Transformer {
         const feedForward = await (await linearAsync(feedForwardInput, block.feedForwardIn, backend, false))
           .geluAsync(backend, false);
         hidden = hidden.add(await linearAsync(feedForward, block.feedForwardOut, backend, false));
-        staged.push({ key: key.data.slice(), value: value.data.slice() });
+        writeCompactKV(
+          reserved.layers[layer]!, key.data, value.data,
+          numHeads, headDimension, sequenceLength, reserved.capacity,
+        );
       }
 
       const normalizedOutput = await hidden.layerNormAsync(
@@ -477,9 +574,12 @@ export class Transformer {
         [1, 1, vocabSize],
       );
 
-      for (let index = 0; index < staged.length; index += 1) {
-        cache.layers[index]!.key = staged[index]!.key;
-        cache.layers[index]!.value = staged[index]!.value;
+      if (reserved.capacity !== cache.capacity) {
+        for (let index = 0; index < reserved.layers.length; index += 1) {
+          cache.layers[index]!.key = reserved.layers[index]!.key;
+          cache.layers[index]!.value = reserved.layers[index]!.value;
+        }
+        cache.capacity = reserved.capacity;
       }
       cache.length = sequenceLength;
       return logits;
@@ -503,6 +603,10 @@ export class Transformer {
       throw new Error('Concurrent updates to the same Transformer KV cache are not supported');
     }
     validateKVCache(cache, this.blocks.length, numHeads, headDimension, contextLength);
+    if (cache.length >= contextLength) {
+      throw new RangeError('Invalid or full Transformer KV cache');
+    }
+    const reserved = reserveKVCache(cache, cache.length + 1, numHeads, headDimension, contextLength);
 
     return Tensor.noGrad(() => {
       const position = Tensor.embedding(
@@ -511,11 +615,10 @@ export class Transformer {
         [1, 1],
       );
       let hidden = Tensor.embedding(this.tokenEmbedding, Int32Array.of(tokenId), [1, 1]).add(position);
-      const staged: { key: Float32Array; value: Float32Array }[] = [];
 
       for (let layer = 0; layer < this.blocks.length; layer += 1) {
         const block = this.blocks[layer]!;
-        const cached = cache.layers[layer]!;
+        const cached = reserved.layers[layer]!;
         const normalized = layerNorm(hidden, block.attentionNorm, layerNormEpsilon);
         const qkv = linear(normalized, block.qkv);
         const query = qkv.sliceLastDim(0, dModel)
@@ -527,28 +630,38 @@ export class Transformer {
         const currentValue = qkv.sliceLastDim(dModel * 2, dModel * 3)
           .reshape([1, 1, numHeads, headDimension])
           .permute([0, 2, 1, 3]);
-        const keyValues = appendKey(cached.key, currentKey.data, numHeads, headDimension, cache.length);
-        const valueValues = appendValue(cached.value, currentValue.data, numHeads, headDimension, cache.length);
-        const key = new Tensor(keyValues, [1, numHeads, headDimension, cache.length + 1]);
-        const value = new Tensor(valueValues, [1, numHeads, cache.length + 1, headDimension]);
-        const scores = query.matmul(key).mul(1 / Math.sqrt(headDimension));
+        writeCurrentKV(
+          cached, currentKey.data, currentValue.data,
+          numHeads, headDimension, reserved.capacity, cache.length,
+        );
+        const nextLength = cache.length + 1;
+        const scoreValues = matmulRightStrided(
+          query.data, cached.key, numHeads, 1, headDimension, nextLength,
+          reserved.capacity, headDimension * reserved.capacity,
+        );
+        const scores = new Tensor(scoreValues, [1, numHeads, 1, nextLength])
+          .mul(1 / Math.sqrt(headDimension));
         const weights = scores.softmax();
-        const attended = weights.matmul(value)
-          .permute([0, 2, 1, 3])
-          .reshape([1, 1, dModel]);
+        const attendedValues = matmulRightStrided(
+          weights.data, cached.value, numHeads, 1, nextLength, headDimension,
+          headDimension, reserved.capacity * headDimension,
+        );
+        const attended = new Tensor(attendedValues, [1, 1, dModel]);
         hidden = hidden.add(linear(attended, block.attentionOutput));
 
         const feedForwardInput = layerNorm(hidden, block.feedForwardNorm, layerNormEpsilon);
         const feedForward = linear(feedForwardInput, block.feedForwardIn).gelu();
         hidden = hidden.add(linear(feedForward, block.feedForwardOut));
-        staged.push({ key: keyValues, value: valueValues });
       }
 
       const normalizedOutput = layerNorm(hidden, this.finalNorm, layerNormEpsilon);
       const logits = normalizedOutput.matmul(this.tokenEmbedding.transpose());
-      for (let index = 0; index < staged.length; index += 1) {
-        cache.layers[index]!.key = staged[index]!.key;
-        cache.layers[index]!.value = staged[index]!.value;
+      if (reserved.capacity !== cache.capacity) {
+        for (let index = 0; index < reserved.layers.length; index += 1) {
+          cache.layers[index]!.key = reserved.layers[index]!.key;
+          cache.layers[index]!.value = reserved.layers[index]!.value;
+        }
+        cache.capacity = reserved.capacity;
       }
       cache.length += 1;
       return logits;
@@ -574,16 +687,19 @@ export class Transformer {
       throw new Error('Concurrent updates to the same Transformer KV cache are not supported');
     }
     validateKVCache(cache, this.blocks.length, numHeads, headDimension, contextLength);
+    if (cache.length >= contextLength) {
+      throw new RangeError('Invalid or full Transformer KV cache');
+    }
+    const reserved = reserveKVCache(cache, cache.length + 1, numHeads, headDimension, contextLength);
     this.activeKVCacheUpdates.add(cache);
 
     try {
     const position = Tensor.embedding(this.positionEmbedding, Int32Array.of(cache.length), [1, 1]).detach();
     let hidden = Tensor.embedding(this.tokenEmbedding, Int32Array.of(tokenId), [1, 1]).detach().add(position);
-    const staged: { key: Float32Array; value: Float32Array }[] = [];
 
     for (let layer = 0; layer < this.blocks.length; layer += 1) {
       const block = this.blocks[layer]!;
-      const cached = cache.layers[layer]!;
+      const cached = reserved.layers[layer]!;
       const normalized = await hidden.layerNormAsync(
         block.attentionNorm.gamma, block.attentionNorm.beta, backend, layerNormEpsilon, false,
       );
@@ -597,15 +713,23 @@ export class Transformer {
       const currentValue = qkv.sliceLastDim(dModel * 2, dModel * 3)
         .reshape([1, 1, numHeads, headDimension])
         .permute([0, 2, 1, 3]);
-      const keyValues = appendKey(cached.key, currentKey.data, numHeads, headDimension, cache.length);
-      const valueValues = appendValue(cached.value, currentValue.data, numHeads, headDimension, cache.length);
-      const key = new Tensor(keyValues, [1, numHeads, headDimension, cache.length + 1]);
-      const value = new Tensor(valueValues, [1, numHeads, cache.length + 1, headDimension]);
-      const scores = (await query.matmulAsync(key, backend, false)).mul(1 / Math.sqrt(headDimension));
+      writeCurrentKV(
+        cached, currentKey.data, currentValue.data,
+        numHeads, headDimension, reserved.capacity, cache.length,
+      );
+      const nextLength = cache.length + 1;
+      const scoreValues = await matmulRightStridedAsync(
+        query.data, cached.key, numHeads, 1, headDimension, nextLength,
+        reserved.capacity, headDimension * reserved.capacity, backend,
+      );
+      const scores = new Tensor(scoreValues, [1, numHeads, 1, nextLength])
+        .mul(1 / Math.sqrt(headDimension));
       const weights = await scores.softmaxAsync(backend, false);
-      const attended = (await weights.matmulAsync(value, backend, false))
-        .permute([0, 2, 1, 3])
-        .reshape([1, 1, dModel]);
+      const attendedValues = await matmulRightStridedAsync(
+        weights.data, cached.value, numHeads, 1, nextLength, headDimension,
+        headDimension, reserved.capacity * headDimension, backend,
+      );
+      const attended = new Tensor(attendedValues, [1, 1, dModel]);
       hidden = hidden.add(await linearAsync(attended, block.attentionOutput, backend, false));
 
       const feedForwardInput = await hidden.layerNormAsync(
@@ -614,7 +738,6 @@ export class Transformer {
       const feedForward = await (await linearAsync(feedForwardInput, block.feedForwardIn, backend, false))
         .geluAsync(backend, false);
       hidden = hidden.add(await linearAsync(feedForward, block.feedForwardOut, backend, false));
-      staged.push({ key: keyValues, value: valueValues });
     }
 
     const normalizedOutput = await hidden.layerNormAsync(
@@ -622,9 +745,12 @@ export class Transformer {
     );
     const logits = await normalizedOutput.matmulAsync(this.tokenEmbedding.transpose(), backend, false);
 
-    for (let index = 0; index < staged.length; index += 1) {
-      cache.layers[index]!.key = staged[index]!.key;
-      cache.layers[index]!.value = staged[index]!.value;
+    if (reserved.capacity !== cache.capacity) {
+      for (let index = 0; index < reserved.layers.length; index += 1) {
+        cache.layers[index]!.key = reserved.layers[index]!.key;
+        cache.layers[index]!.value = reserved.layers[index]!.value;
+      }
+      cache.capacity = reserved.capacity;
     }
     cache.length += 1;
     return logits;

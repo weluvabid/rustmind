@@ -4,6 +4,7 @@ import type { ModelConfig } from '../src/core/config.js';
 import { Random } from '../src/core/random.js';
 import { TokenDataset } from '../src/dataset/token-dataset.js';
 import { Generator } from '../src/inference/generator.js';
+import { WebGPUResidentDecoder } from '../src/inference/webgpu-resident.js';
 import { AdamW, type AdamWBackend } from '../src/optim/adamw.js';
 import { crossEntropy, type AsyncMathBackend } from '../src/tensor/tensor.js';
 import { sampleNextToken } from '../src/inference/sampler.js';
@@ -132,8 +133,12 @@ class EventCollector {
 
 class ProfiledBackend implements AsyncMathBackend, AdamWBackend {
   private readonly operations = new Map<string, { calls: number; inputBytes: number; outputBytes: number; durations: number[]; shapes: Map<string, number> }>();
-  constructor(private readonly inner: AsyncMathBackend & AdamWBackend) {}
+  constructor(private readonly inner: WebGPUBackend) {}
   reset(): void { this.operations.clear(); }
+  createGpuTensor(data: Float32Array, shape: readonly number[], label?: string) {
+    return this.inner.createGpuTensor(data, shape, label);
+  }
+  createCommandBatch() { return this.inner.createCommandBatch(); }
   private shape(name: string, shape: string): void { const item = this.operations.get(name) ?? { calls: 0, inputBytes: 0, outputBytes: 0, durations: [], shapes: new Map<string, number>() }; item.shapes.set(shape, (item.shapes.get(shape) ?? 0) + 1); this.operations.set(name, item); }
   report() {
     return Object.fromEntries([...this.operations].map(([name, item]) => [name, { calls: item.calls, inputBytes: item.inputBytes, outputBytes: item.outputBytes, shapeHistogram: Object.fromEntries(item.shapes), ...summarize(item.durations) }]));
@@ -154,12 +159,17 @@ class ProfiledBackend implements AsyncMathBackend, AdamWBackend {
   }
   matmul(a: Float32Array, b: Float32Array, r: number, k: number, c: number) { this.shape('matmul', `${r}x${k}*${k}x${c}`); return this.measure('matmul', bytes(a) + bytes(b), () => this.inner.matmul(a, b, r, k, c), bytes); }
   batchedMatmul(a: Float32Array, b: Float32Array, n: number, r: number, k: number, c: number) { this.shape('batchedMatmul', `b${n}:${r}x${k}*${k}x${c}`); return this.measure('batchedMatmul', bytes(a) + bytes(b), () => this.inner.batchedMatmul(a, b, n, r, k, c), bytes); }
+  batchedMatmulRightStrided(a: Float32Array, b: Float32Array, n: number, r: number, k: number, c: number, rowStride: number, batchStride: number) { this.shape('batchedMatmulRightStrided', `b${n}:${r}x${k}*${k}x${c}:rs${rowStride}:bs${batchStride}`); return this.measure('batchedMatmulRightStrided', bytes(a) + bytes(b), () => this.inner.batchedMatmulRightStrided(a, b, n, r, k, c, rowStride, batchStride), bytes); }
   softmax(a: Float32Array, r: number, w: number) { this.shape('softmax', `${r}x${w}`); return this.measure('softmax', bytes(a), () => this.inner.softmax(a, r, w), bytes); }
   gelu(a: Float32Array) { this.shape('gelu', `n=${a.length}`); return this.measure('gelu', bytes(a), () => this.inner.gelu(a), bytes); }
   layerNorm(a: Float32Array, g: Float32Array, b: Float32Array, r: number, w: number, e?: number) { this.shape('layerNorm', `${r}x${w}`); return this.measure('layerNorm', bytes(a) + bytes(g) + bytes(b), () => this.inner.layerNorm(a, g, b, r, w, e), bytes); }
   adamw(p: Float32Array, g: Float32Array, m: Float32Array, v: Float32Array, options: Parameters<AdamWBackend['adamw']>[4]) {
     this.shape('adamw', `n=${p.length}`);
     return this.measure('adamw', bytes(p) + bytes(g) + bytes(m) + bytes(v), () => this.inner.adamw(p, g, m, v, options), (result) => bytes(result.parameters) + bytes(result.firstMoment) + bytes(result.secondMoment));
+  }
+  adamwApply(p: Float32Array, m: Float32Array, v: Float32Array, options: Parameters<NonNullable<AdamWBackend['adamwApply']>>[3]) {
+    this.shape('adamwApply', `n=${p.length}`);
+    return this.measure('adamwApply', bytes(p) + bytes(m) + bytes(v), () => this.inner.adamwApply(p, m, v, options), bytes);
   }
 }
 
@@ -193,7 +203,6 @@ async function profileLatencyByPosition(
 ) {
   const promptIds = Int32Array.from([256, ...new TextEncoder().encode(prompt)]);
   const referenceBackend = new ProfiledBackend(backend);
-  const cachedBackend = new ProfiledBackend(backend);
   const referenceSamples = Array.from({ length: generatedTokens }, () => [] as number[]);
   const cachedSamples = Array.from({ length: generatedTokens }, () => [] as number[]);
   const runReference = async () => {
@@ -222,22 +231,27 @@ async function profileLatencyByPosition(
     const generated: number[] = [];
     const durations: number[] = [];
     const decisions: { token: number; top: ReturnType<typeof topLogits> }[] = [];
-    const cache = model.createKVCache();
-    let started = performance.now();
-    let logits = await model.prefillKVCacheAsync(promptIds, cache, cachedBackend);
-    durations.push(performance.now() - started);
-    for (let position = 0; position < generatedTokens; position += 1) {
-      const vector = logits.data.subarray(logits.data.length - model.config.vocabSize);
-      const next = sampleNextToken(vector, random, { temperature: 0 });
-      decisions.push({ token: next, top: topLogits(vector) });
-      generated.push(next);
-      if (position + 1 < generatedTokens) {
-        started = performance.now();
-        logits = await model.forwardTokenWithCacheAsync(next, cache, cachedBackend);
-        durations.push(performance.now() - started);
+    let resident: WebGPUResidentDecoder | undefined;
+    try {
+      const started = performance.now();
+      resident = await WebGPUResidentDecoder.create(model, backend);
+      let logits = await resident.prefill(promptIds);
+      durations.push(performance.now() - started);
+      for (let position = 0; position < generatedTokens; position += 1) {
+        const vector = logits.subarray(logits.length - model.config.vocabSize);
+        const next = sampleNextToken(vector, random, { temperature: 0 });
+        decisions.push({ token: next, top: topLogits(vector) });
+        generated.push(next);
+        if (position + 1 < generatedTokens) {
+          const started = performance.now();
+          logits = await resident.decode(next, promptIds.length + position);
+          durations.push(performance.now() - started);
+        }
       }
+      return { generated, durations, decisions };
+    } finally {
+      await resident?.dispose();
     }
-    return { generated, durations, decisions };
   };
   const mismatch = (reference: Awaited<ReturnType<typeof runReference>>, cached: Awaited<ReturnType<typeof runCached>>, sample: number | string) => {
     const position = reference.generated.findIndex((token, index) => token !== cached.generated[index]);
@@ -258,7 +272,7 @@ async function profileLatencyByPosition(
     const cached = await runCached();
     mismatch(reference, cached, `warmup-${index}`);
   }
-  collector.reset(); referenceBackend.reset(); cachedBackend.reset();
+  collector.reset(); referenceBackend.reset();
   for (let index = 0; index < SAMPLES; index += 1) {
     let reference: Awaited<ReturnType<typeof runReference>>;
     let cached: Awaited<ReturnType<typeof runCached>>;
@@ -275,9 +289,9 @@ async function profileLatencyByPosition(
     reference: referenceSamples.map(summarize),
     cached: cachedSamples.map(summarize),
     speedupByPosition: referenceSamples.map((values, index) => summarize(values).medianMilliseconds / summarize(cachedSamples[index]!).medianMilliseconds),
-    backendOperations: { reference: referenceBackend.report(), cached: cachedBackend.report() },
+    backendOperations: { reference: referenceBackend.report(), cached: { execution: 'GPU-resident command batch' } },
     backendEvents: collector.report(),
-    note: 'Position 0 includes prompt prefill for cached inference; subsequent cached positions measure one-token decode. Reference positions each recompute the full current context.',
+    note: 'Position 0 includes resident-weight upload and fully GPU-resident prompt prefill; subsequent cached positions measure one-token GPU-resident decode. Each cached position uses one command submission and one logits readback. Reference positions recompute the full current context.',
   };
 }
 
@@ -363,16 +377,33 @@ async function profileInference(
     await model.prefillKVCacheAsync(promptIds, cache, prefillBackend);
     return cache.length;
   });
-  const decodeBackend = new ProfiledBackend(backend);
-  collector.setPhase(`${id}:single-token-decode`);
-  const decode = await sample(async () => {
-    const cache = model.createKVCache();
-    collector.setPhase(`${id}:decode-prefill`);
-    await model.prefillKVCacheAsync(promptIds, cache, backend);
-    collector.setPhase(`${id}:single-token-decode`);
-    const started = performance.now(); await model.forwardTokenWithCacheAsync(97, cache, decodeBackend);
-    return performance.now() - started;
+  collector.setPhase(`${id}:resident-prefill`);
+  const residentPrefill = await sample(async () => {
+    const resident = await WebGPUResidentDecoder.create(model, backend);
+    try {
+      const started = performance.now();
+      const logits = await resident.prefill(promptIds);
+      return { elapsed: performance.now() - started, logitsLength: logits.length };
+    } finally {
+      await resident.dispose();
+    }
   });
+  const decodeDurations: number[] = [];
+  for (let index = 0; index < WARMUPS + SAMPLES; index += 1) {
+    const resident = await WebGPUResidentDecoder.create(model, backend);
+    try {
+      collector.setPhase(`${id}:decode-prefill`);
+      await resident.prefill(promptIds);
+      collector.setPhase(`${id}:single-token-decode`);
+      const started = performance.now();
+      await resident.decode(97, promptIds.length);
+      const elapsed = performance.now() - started;
+      if (index >= WARMUPS) decodeDurations.push(elapsed);
+    } finally {
+      await resident.dispose();
+    }
+  }
+  const decode = summarize(decodeDurations);
   const generationBackendEvents = collector.report();
   const latencyByPosition = await profileLatencyByPosition(id, model, prompt, generatedTokens, backend, collector);
   const referenceSummary = summarize(referenceTimes);
@@ -397,19 +428,21 @@ async function profileInference(
     kvCache: {
       estimatedBytesAfterPrefill: cacheBytesPerToken * promptLength,
       estimatedBytesAtGenerationEnd: cacheBytesPerToken * cacheFinalLength,
+      estimatedAllocatedBytes: cacheBytesPerToken * config.contextLength,
       bytesPerToken: cacheBytesPerToken,
       estimatedKWriteBytesPerGeneratedToken: cacheBytesPerToken,
-      estimatedKVCopyBytesPerDecodeTokenAtEnd: cacheBytesPerToken * cacheFinalLength,
+      estimatedKVCopyBytesPerDecodeTokenAtEnd: 0,
       theoreticalAttentionScoreElements: { reference: referenceAttentionElements, cached: cachedAttentionElements, reductionRatio: referenceAttentionElements / cachedAttentionElements },
       theoreticalQkvTokenPositions: { reference: referenceAttentionPositions.reduce((sum, length) => sum + length, 0), cached: promptLength + Math.max(0, generatedTokens - 1) },
-      note: 'Derived from the current dense causal-attention and KV-cache algorithm; these are logical work estimates, not hardware memory-traffic counters.',
+      note: 'Active K/V bytes and allocated fixed-capacity GPU buffers are estimated separately. Incremental decode writes only the new K/V token and does not repack the cache; logical attention estimates are not hardware memory-traffic counters.',
     },
     prefill: { endToEnd: prefill.distribution, cacheLength: prefill.last, backendOperations: prefillBackend.report() },
-    singleTokenDecode: { endToEndDecodeMilliseconds: decode.distribution, backendOperations: decodeBackend.report() },
+    gpuResidentPrefill: { endToEnd: residentPrefill.distribution, last: residentPrefill.last },
+    singleTokenDecode: { endToEndDecodeMilliseconds: decode },
     latencyByGeneratedPosition: latencyByPosition,
-    backendOperations: { reference: referenceBackend.report(), cached: cachedBackend.report() },
+    backendOperations: { reference: referenceBackend.report(), cached: { execution: 'GPU-resident command batches' } },
     backendEvents: generationBackendEvents,
-    note: 'Token equality is asserted for complete generation and each per-position trace. Single-token decode is separately measured after cache prefill.',
+    note: 'Token equality is asserted for complete generation and each per-position trace. GPU-resident prompt prefill and incremental single-token decode are measured separately.',
   };
 }
 

@@ -25,6 +25,24 @@ const cpuAsyncBackend: AsyncMathBackend = {
     }
     return output;
   },
+  async batchedMatmulRightStrided(
+    left, right, batchCount, rows, inner, columns, rightRowStride, rightBatchStride,
+  ) {
+    const output = new Float32Array(batchCount * rows * columns);
+    for (let batch = 0; batch < batchCount; batch += 1) {
+      for (let row = 0; row < rows; row += 1) {
+        for (let column = 0; column < columns; column += 1) {
+          let sum = 0;
+          for (let index = 0; index < inner; index += 1) {
+            sum += left[(batch * rows + row) * inner + index]!
+              * right[batch * rightBatchStride + index * rightRowStride + column]!;
+          }
+          output[(batch * rows + row) * columns + column] = sum;
+        }
+      }
+    }
+    return output;
+  },
   async softmax(input, rows, width) {
     return new Tensor(input, [rows, width]).softmax().data;
   },
@@ -310,6 +328,9 @@ test('incremental KV cache logits match full-context reference at every position
     const offset = (prefix.length - 1) * vocabularySize;
 
     assert.equal(cache.length, position + 1);
+    assert.ok(cache.capacity >= cache.length);
+    assert.equal(cache.layers[0]!.key.length, tinyConfig.numHeads * (tinyConfig.dModel / tinyConfig.numHeads) * cache.capacity);
+    assert.equal(cache.layers[0]!.value.length, cache.layers[0]!.key.length);
     for (let vocabulary = 0; vocabulary < vocabularySize; vocabulary += 1) {
       const difference = Math.abs(
         cachedLogits.data[vocabulary]! - reference.data[offset + vocabulary]!,
@@ -323,6 +344,34 @@ test('incremental KV cache logits match full-context reference at every position
 
   assert.throws(() => model.forwardTokenWithCache(97, cache), /Invalid or full Transformer KV cache/);
   assert.equal(cache.length, tokens.length);
+});
+
+test('KV cache grows geometrically without repacking on every token', () => {
+  const config = { ...tinyConfig, contextLength: 64 };
+  const model = new Transformer(config, 20261130);
+  const cache = model.createKVCache();
+
+  for (let position = 0; position < 40; position += 1) {
+    const token = position === 0 ? 256 : 65 + (position % 26);
+    const cachedLogits = model.forwardTokenWithCache(token, cache);
+    const prefix = Int32Array.from(
+      Array.from({ length: position + 1 }, (_, index) => index === 0 ? 256 : 65 + (index % 26)),
+    );
+    const reference = model.forward(prefix, {
+      batchSize: 1,
+      sequenceLength: prefix.length,
+      trackGradients: false,
+    });
+    const offset = (prefix.length - 1) * config.vocabSize;
+
+    assert.equal(cache.length, position + 1);
+    assert.ok(cache.capacity >= cache.length);
+    assert.ok(cache.capacity === 8 || cache.capacity === 16 || cache.capacity === 32 || cache.capacity === 64);
+    for (let index = 0; index < config.vocabSize; index += 1) {
+      assert.ok(Math.abs(cachedLogits.data[index]! - reference.data[offset + index]!) < 2e-5);
+    }
+  }
+  assert.equal(cache.capacity, 64);
 });
 
 test('batched async KV prefill matches full-context logits and seeds incremental decoding', async () => {
@@ -381,6 +430,31 @@ test('batched async KV prefill matches full-context logits and seeds incremental
   );
   assert.equal(failedCache.length, 0);
   assert.ok(failedCache.layers.every((layer) => layer.key.length === 0 && layer.value.length === 0));
+});
+
+test('async KV cache preserves strided storage while growing across capacity boundaries', async () => {
+  const config = { ...tinyConfig, contextLength: 32 };
+  const model = new Transformer(config, 20261131);
+  const tokens = Int32Array.from(
+    Array.from({ length: 20 }, (_, index) => index === 0 ? 256 : 65 + (index % 26)),
+  );
+  const cache = model.createKVCache();
+  let cached = await model.prefillKVCacheAsync(tokens.slice(0, 6), cache, cpuAsyncBackend);
+
+  for (let length = 7; length <= tokens.length; length += 1) {
+    cached = await model.forwardTokenWithCacheAsync(tokens[length - 1]!, cache, cpuAsyncBackend);
+    const full = await model.forwardAsync(tokens.slice(0, length), {
+      batchSize: 1,
+      sequenceLength: length,
+      trackGradients: false,
+    }, cpuAsyncBackend);
+    const offset = (length - 1) * config.vocabSize;
+    assert.equal(cache.length, length);
+    assert.equal(cache.capacity, length <= 8 ? 8 : length <= 16 ? 16 : 32);
+    for (let index = 0; index < config.vocabSize; index += 1) {
+      assert.ok(Math.abs(cached.data[index]! - full.data[offset + index]!) < 2e-5);
+    }
+  }
 });
 
 test('cached generation matches reference generation across context-window rollover', () => {

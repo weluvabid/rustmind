@@ -208,6 +208,40 @@ test('Transformer and Trainer can run the asynchronous backend path end to end',
   assert.deepEqual(cachedGeneration.tokenIds, referenceGeneration.tokenIds);
 });
 
+test('single-token cached generation does not allocate an unused resident GPU decoder', async () => {
+  const model = new Transformer({
+    vocabSize: 260,
+    dModel: 8,
+    numLayers: 1,
+    numHeads: 2,
+    contextLength: 16,
+    ffnDim: 16,
+    layerNormEpsilon: 1e-5,
+  }, 109);
+  const generator = new Generator(model);
+  let residentAllocations = 0;
+  const backend = Object.assign(new CpuAsyncBackend(), {
+    createGpuTensor() {
+      residentAllocations += 1;
+      throw new Error('resident decoder should not be allocated for one token');
+    },
+    createCommandBatch() {
+      residentAllocations += 1;
+      throw new Error('resident decoder should not be allocated for one token');
+    },
+  });
+
+  const result = await generator.generateWebGPUCached('Future', {
+    maxNewTokens: 1,
+    temperature: 0,
+    stopAtEos: false,
+    seed: 11,
+  }, backend);
+
+  assert.equal(result.generatedTokens, 1);
+  assert.equal(residentAllocations, 0);
+});
+
 test('asynchronous LayerNorm, softmax and GELU vector-Jacobian products match CPU reference', async () => {
   const backend = new CpuAsyncBackend();
   const values = [0.2, -0.4, 0.7, 1.1, -0.3, 0.9];
