@@ -1,0 +1,27 @@
+{
+  "name": "rust-async-cpu-reference-v0",
+  "seed": 20261129,
+  "model": {
+    "vocabSize": 260,
+    "dModel": 32,
+    "numLayers": 2,
+    "numHeads": 4,
+    "contextLength": 64,
+    "ffnDim": 128,
+    "layerNormEpsilon": 0.00001
+  },
+  "training": {
+    "batchSize": 2,
+    "sequenceLength": 48,
+    "steps": 25,
+    "learningRate": 0.001,
+    "weightDecay": 0.01,
+    "maxGradientNorm": 1
+  },
+  "dataset": {
+    "train": "corpus/train/foundations.jsonl",
+    "validation": "corpus/validation/core-concepts.jsonl",
+    "test": "corpus/test/questions.jsonl"
+  },
+  "notes": "CPU reference experiment only. Do not report as WebGPU training. Record runtime and hardware with results."
+}

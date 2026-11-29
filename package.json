@@ -1,0 +1,43 @@
+{
+  "name": "rustmind",
+  "version": "0.1.0",
+  "private": false,
+  "description": "A browser-native language model built from first principles, with a custom tensor engine and WebGPU kernels.",
+  "type": "module",
+  "packageManager": "pnpm@12.0.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "clean": "node ./scripts/clean.mjs",
+    "build": "pnpm clean && tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node ./scripts/test.mjs",
+    "benchmark": "tsx benchmarks/run.ts",
+    "check": "pnpm typecheck && pnpm build && pnpm test",
+    "prepare": "sh ./scripts/install-hooks.sh",
+    "precommit": "pnpm check"
+  },
+  "dependencies": {
+    "@webgpu/types": "0.1.64"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.30",
+    "ml-matrix": "6.12.1",
+    "tsx": "4.19.4",
+    "typescript": "5.8.3"
+  },
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist/src",
+    "README.md"
+  ],
+  "sideEffects": false
+}

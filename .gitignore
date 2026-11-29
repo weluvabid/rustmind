@@ -2,6 +2,9 @@
 node_modules/
 .pnpm-store/
 vendor/
+package-lock.json
+npm-shrinkwrap.json
+yarn.lock
 
 # Build output
 dist/

@@ -1,0 +1,31 @@
+{
+  "benchmark": "rustmind-cpu-reference",
+  "environment": {
+    "node": "v22.16.0",
+    "platform": "linux",
+    "architecture": "x64",
+    "execution": "isolated container; not the target Mac Studio"
+  },
+  "matrixMultiplication": {
+    "shape": "128x128 * 128x128",
+    "samples": 20,
+    "medianMilliseconds": 4.640022000000002,
+    "p95Milliseconds": 5.213698000000008
+  },
+  "trainingStep": {
+    "modelParameters": 35840,
+    "batchSize": 2,
+    "sequenceLength": 32,
+    "loss": 5.598654747009277,
+    "gradientNorm": 1.983228403331618,
+    "milliseconds": 165.71678400000002,
+    "tokensPerSecond": 386.20107423759805
+  },
+  "methodology": {
+    "seed": 20261129,
+    "matmulWarmupIterations": 5,
+    "matmulMeasuredIterations": 20,
+    "trainingMeasuredSteps": 1,
+    "note": "Single-run engineering baseline, not a statistically robust performance claim. Repeat on target hardware with controlled browser/runtime and power conditions."
+  }
+}

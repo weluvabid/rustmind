@@ -1,0 +1,25 @@
+{
+  "experiment": "rust-async-cpu-reference-v0",
+  "environment": {
+    "node": "v22.16.0",
+    "platform": "linux",
+    "architecture": "x64",
+    "execution": "isolated container; not the target Mac Studio"
+  },
+  "seed": 20261129,
+  "modelParameters": 35840,
+  "trainingTokens": 6125,
+  "validationTokens": 854,
+  "steps": 25,
+  "lastTrainingLoss": 4.595614433288574,
+  "validationBefore": {
+    "loss": 5.590648889541626,
+    "perplexity": 267.9094069354576
+  },
+  "validationAfter": {
+    "loss": 4.4713051319122314,
+    "perplexity": 87.47080949315225
+  },
+  "checkpointBytes": 436581,
+  "interpretation": "A smoke experiment showing the CPU reference implementation can optimize this small corpus. It does not establish language understanding or held-out question-answering quality."
+}

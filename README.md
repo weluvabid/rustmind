@@ -1,76 +1,122 @@
-# OSS Repository Template
+# RustMind
 
-A small, reusable baseline for independent open-source repositories.
+**A language model, built from first principles.**
 
-This repository contains language-agnostic repository hygiene plus optional tooling profiles.
+RustMind is a TypeScript implementation of a small decoder-only Transformer trained on a curated Rust async and futures corpus. It includes a CPU tensor engine, reverse-mode automatic differentiation, a WebGPU compute backend, AdamW optimization, autoregressive generation, and checkpoint persistence.
 
-## What's included
+## Model
 
-### Core
-- EditorConfig defaults.
-- General-purpose Git ignore rules.
-- Conventional Commit message validation.
-- A Git hook installer that respects an existing `core.hooksPath`.
-- Pull request and contribution templates.
-- Guidance for branch protection and repository setup.
+The default model is a pre-LayerNorm decoder-only Transformer:
 
-### Optional profiles
-- `profiles/node-pnpm/` — Node.js + pnpm CI, formatting, linting, and hook conventions.
-- `profiles/typescript/` — ESLint flat config and Prettier defaults for JS/TS projects.
+| Configuration | Value |
+|---|---:|
+| Vocabulary | 260 byte-level tokens |
+| Embedding dimension | 128 |
+| Transformer blocks | 4 |
+| Attention heads | 4 |
+| Head dimension | 32 |
+| Feed-forward dimension | 512 |
+| Context length | 256 |
+| Activation | GELU |
+| Normalization | Pre-LayerNorm |
+| Output projection | Tied token embeddings |
+| Parameters | 859,392 |
 
-Profiles are reference files. Copy only the files a project actually needs; do not blindly install every profile.
+The model starts with seeded random parameters and learns through next-token prediction.
 
-## Create a repository from this template
+## Implemented components
 
-1. Create a public GitHub repository named `oss-template`.
-2. Push the contents of this repository to its `main` branch.
-3. Open **Settings → General → Template repository** and enable **Template repository**.
-4. For a new project, select **Use this template → Create a new repository**.
-5. Choose the owner, repository name, visibility, and create it.
+- **Tokenizer:** UTF-8 byte encoding with BOS, EOS, PAD and UNK token IDs.
+- **Corpus:** JSONL parsing, schema validation, source provenance and separate training, validation and test splits.
+- **Tensor engine:** Contiguous Float32 storage, broadcasting, matrix multiplication, batched matrix multiplication, reshape, permutation, embedding lookup and reductions.
+- **Autograd:** Dynamic computation graph, reverse-mode differentiation and gradient accumulation.
+- **Transformer:** Token and position embeddings, causal multi-head attention, feed-forward blocks, GELU, residual connections and tied embeddings.
+- **Training:** Deterministic batches, next-token cross-entropy, gradient clipping, AdamW and learning-rate scheduling.
+- **WebGPU:** Tiled and batched matrix multiplication, softmax, GELU, LayerNorm and AdamW WGSL kernels.
+- **Inference:** CPU and asynchronous WebGPU autoregressive generation with temperature and top-k sampling.
+- **Persistence:** Versioned binary checkpoints and IndexedDB storage.
+- **Evaluation:** Validation loss/perplexity and expected-concept coverage for held-out questions.
 
-A repository created from a GitHub template gets its own history. It does not retrofit existing repositories.
+The WebGPU training path uses GPU matrix multiplication in forward and backward passes, selected forward kernels and packed AdamW updates. Embedding lookup, residual and elementwise graph operations, selected vector-Jacobian products, and cross-entropy execute on the CPU. GPU primitives currently use explicit input uploads and result readback.
 
-## Adopt the core hooks
+## Requirements
 
-The core hook installer is a shell script and does not require Node.js:
+- Node.js 26.13.0 (`.node-version`)
+- pnpm 12.x
+- A WebGPU-capable browser for GPU examples
 
-```sh
-sh scripts/install-hooks.sh
+## Install and verify
+
+```bash
+pnpm install
+pnpm check
+pnpm build
 ```
 
-It configures Git to use `.githooks/`.
+## Run the CPU benchmark
 
-The `commit-msg` hook enforces this Conventional Commit subject format:
+```bash
+pnpm benchmark
+```
+
+The benchmark reports the runtime, random seed, CPU matrix multiplication latency, model parameter count, training-step loss, gradient norm, elapsed time and throughput.
+
+## Run the WebGPU smoke test
+
+Serve the repository through a secure context:
+
+```bash
+pnpm build
+python3 -m http.server 8000
+```
+
+Open `http://localhost:8000/examples/webgpu-smoke.html`. The page compares WebGPU kernel results with the CPU tensor implementation and releases the device when the test completes.
+
+## Project layout
 
 ```text
-type(scope): imperative description
+src/
+  core/          Configuration, shapes and deterministic PRNG
+  tensor/        CPU tensor representation and operations
+  backends/
+    webgpu/      Device lifecycle, buffer pool and WGSL kernels
+  nn/            Transformer and parameter utilities
+  optim/         AdamW
+  training/      Training loop and learning-rate schedule
+  inference/     Autoregressive generation and sampling
+  tokenizer/     Byte-level tokenizer
+  dataset/       Dataset batching and JSONL corpus validation
+  persistence/   Binary checkpoints and IndexedDB store
+
+corpus/
+  train/         Training documents
+  validation/    Validation documents
+  test/          Held-out evaluation questions
+
+tests/            Numerical, gradient, unit and integration tests
+benchmarks/       CPU benchmark entrypoint
+examples/         CPU/WebGPU training examples and GPU smoke page
+docs/             Architecture, mathematics and implementation notes
 ```
 
-Examples:
+## Design decisions
 
-```text
-feat(cache): add weighted eviction
-fix(shell): preserve focus after navigation
-docs: explain local development
-chore: update repository tooling
-```
+- Model parameters are initialized locally from a deterministic seed.
+- The Transformer, autograd, optimizer and training loop are implemented in RustMind.
+- `ml-matrix` is used as an independent CPU reference in numerical tests.
+- CPU tensor operations provide the reference implementation.
+- WebGPU kernels provide GPU execution for the implemented operations.
+- The core library has no UI-framework dependency. A browser demo can consume it through the library API.
 
-Allowed types are `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, and `revert`.
+## Documentation
 
-## Adopt an optional profile
+- [Architecture](docs/architecture/overview.md)
+- [Mathematics and tensor semantics](docs/mathematics/tensors-and-autograd.md)
+- [GPU execution](docs/implementation/gpu-execution.md)
+- [Training and evaluation](docs/implementation/training-and-evaluation.md)
+- [Evaluation methodology](docs/implementation/evaluation.md)
+- [Execution progress](docs/execution/progress.md)
 
-Read the profile's `README.md` before copying files. Each profile documents:
-- Which files to copy.
-- Required development dependencies.
-- Required package scripts.
-- What is intentionally excluded.
+## License
 
-## Repository setup after creation
-
-Recommended baseline:
-- Protect `main`; require pull requests and passing CI before merge.
-- Require branches to be up to date if the project benefits from strict merge validation.
-- Enable Dependabot only for ecosystems the project actually uses.
-- Keep Actions permissions read-only by default; grant write permissions per job.
-- Pin third-party GitHub Actions to full commit SHAs and retain a version comment.
-- Keep release and deployment workflows out of the baseline unless the project needs them.
+A license has not been selected yet.
