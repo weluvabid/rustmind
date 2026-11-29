@@ -1,0 +1,564 @@
+import { WebGPUBackend, type WebGPUProfileEvent } from '../src/backends/webgpu/webgpu-backend.js';
+import { Transformer } from '../src/nn/transformer.js';
+import type { ModelConfig } from '../src/core/config.js';
+import { Random } from '../src/core/random.js';
+import { TokenDataset } from '../src/dataset/token-dataset.js';
+import { Generator } from '../src/inference/generator.js';
+import { AdamW, type AdamWBackend } from '../src/optim/adamw.js';
+import { crossEntropy, type AsyncMathBackend } from '../src/tensor/tensor.js';
+import { sampleNextToken } from '../src/inference/sampler.js';
+
+const SEED = 20261129;
+const WARMUPS = 3;
+const SAMPLES = 20;
+const VOCAB_SIZE = 260;
+const CONTEXT_LENGTH = 512;
+const BASE_CONFIG: ModelConfig = {
+  vocabSize: VOCAB_SIZE, dModel: 32, numLayers: 2, numHeads: 4,
+  contextLength: CONTEXT_LENGTH, ffnDim: 128, layerNormEpsilon: 1e-5,
+};
+const MODEL_PROFILES: readonly { id: string; config: ModelConfig }[] = [
+  { id: 'small', config: BASE_CONFIG },
+  { id: 'medium', config: { ...BASE_CONFIG, dModel: 64, numLayers: 4, ffnDim: 256 } },
+  { id: 'large', config: { ...BASE_CONFIG, dModel: 128, numLayers: 6, ffnDim: 512 } },
+];
+
+export interface WebGPUProfileProgress {
+  readonly profile: string;
+  readonly completedProfiles: number;
+  readonly totalProfiles: number;
+  readonly status: 'running' | 'complete' | 'failed';
+  readonly error?: string;
+}
+
+interface Distribution {
+  readonly samples: number;
+  readonly minMilliseconds: number;
+  readonly maxMilliseconds: number;
+  readonly meanMilliseconds: number;
+  readonly medianMilliseconds: number;
+  readonly p95Milliseconds: number;
+  readonly standardDeviationMilliseconds: number;
+}
+interface Aggregate {
+  calls: number;
+  bytes: number;
+  totalMilliseconds: number;
+  readonly durations: number[];
+}
+
+function aggregate(): Aggregate { return { calls: 0, bytes: 0, totalMilliseconds: 0, durations: [] }; }
+function pushBounded(values: number[], value: number, limit: number, seen: number): void {
+  if (values.length < limit) { values.push(value); return; }
+  const random = (Math.imul(seen, 1_664_525) + 1_013_904_223) >>> 0;
+  const slot = Math.floor((random / 0x1_0000_0000) * seen);
+  if (slot < limit) values[slot] = value;
+}
+function summarize(values: readonly number[]): Distribution {
+  if (values.length === 0) return { samples: 0, minMilliseconds: 0, maxMilliseconds: 0, meanMilliseconds: 0, medianMilliseconds: 0, p95Milliseconds: 0, standardDeviationMilliseconds: 0 };
+  const sorted = [...values].sort((a, b) => a - b);
+  const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+  const variance = values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length;
+  const quantile = (q: number) => sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)]!;
+  return { samples: values.length, minMilliseconds: sorted[0]!, maxMilliseconds: sorted[sorted.length - 1]!, meanMilliseconds: mean, medianMilliseconds: quantile(0.5), p95Milliseconds: quantile(0.95), standardDeviationMilliseconds: Math.sqrt(variance) };
+}
+function bytes(values: Float32Array): number { return values.byteLength; }
+
+class EventCollector {
+  private readonly groups = new Map<string, Aggregate>();
+  private phase = 'unassigned';
+  setPhase(phase: string): void { this.phase = phase; }
+  private totalUploadBytes = 0;
+  private uploadCalls = 0;
+  private uploadHostMilliseconds = 0;
+  private totalReadbackBytes = 0;
+  private totalQueueSubmitDuration = 0;
+  private queueSubmissions = 0;
+  private mapWaitMilliseconds = 0;
+  private mapWaitCalls = 0;
+  private readbackCopyMilliseconds = 0;
+  private readbackCopyCalls = 0;
+  private pipelineCreationMilliseconds = 0;
+  private pipelineCreations = 0;
+  private bufferAcquires = 0;
+  private bufferReuses = 0;
+  private bufferReleases = 0;
+
+  onEvent = (event: WebGPUProfileEvent): void => {
+    const key = `${this.phase}:${event.kind}:${event.label}`;
+    const group = this.groups.get(key) ?? aggregate();
+    group.calls += 1;
+    group.bytes += event.bytes ?? 0;
+    group.totalMilliseconds += event.durationMilliseconds;
+    pushBounded(group.durations, event.durationMilliseconds, 128, group.calls);
+    this.groups.set(key, group);
+    if (event.kind === 'upload') { this.totalUploadBytes += event.bytes ?? 0; this.uploadCalls += 1; this.uploadHostMilliseconds += event.durationMilliseconds; }
+    if (event.kind === 'readback-copy') { this.totalReadbackBytes += event.bytes ?? 0; this.readbackCopyMilliseconds += event.durationMilliseconds; this.readbackCopyCalls += 1; }
+    if (event.kind === 'queue-submit') { this.totalQueueSubmitDuration += event.durationMilliseconds; this.queueSubmissions += 1; }
+    if (event.kind === 'map-wait') { this.mapWaitMilliseconds += event.durationMilliseconds; this.mapWaitCalls += 1; }
+    if (event.kind === 'pipeline-create') { this.pipelineCreationMilliseconds += event.durationMilliseconds; this.pipelineCreations += 1; }
+    if (event.kind === 'buffer-acquire') { this.bufferAcquires += 1; if (event.reused) this.bufferReuses += 1; }
+    if (event.kind === 'buffer-release') this.bufferReleases += 1;
+  };
+
+  reset(): void {
+    this.phase = 'unassigned'; this.groups.clear(); this.totalUploadBytes = 0; this.uploadCalls = 0; this.uploadHostMilliseconds = 0; this.totalReadbackBytes = 0;
+    this.totalQueueSubmitDuration = 0; this.queueSubmissions = 0; this.mapWaitMilliseconds = 0;
+    this.mapWaitCalls = 0; this.readbackCopyMilliseconds = 0; this.readbackCopyCalls = 0;
+    this.pipelineCreationMilliseconds = 0; this.pipelineCreations = 0; this.bufferAcquires = 0;
+    this.bufferReuses = 0; this.bufferReleases = 0;
+  }
+  report() {
+    return {
+      totals: {
+        uploadBytes: this.totalUploadBytes, uploadCalls: this.uploadCalls, uploadHostMilliseconds: this.uploadHostMilliseconds,
+        readbackBytes: this.totalReadbackBytes,
+        queueSubmissions: this.queueSubmissions, queueSubmitHostMilliseconds: this.totalQueueSubmitDuration,
+        readbackCopies: this.readbackCopyCalls, readbackCopyHostMilliseconds: this.readbackCopyMilliseconds,
+        mapWaitCalls: this.mapWaitCalls, mapWaitMilliseconds: this.mapWaitMilliseconds,
+        pipelineCreations: this.pipelineCreations, pipelineCreationMilliseconds: this.pipelineCreationMilliseconds,
+        bufferAcquires: this.bufferAcquires, bufferReuses: this.bufferReuses, bufferReleases: this.bufferReleases,
+        gpuTimestampSamples: [...this.groups.entries()].filter(([key]) => key.includes(':gpu-timestamp:')).reduce((sum, [, value]) => sum + value.calls, 0),
+        gpuExecutionMilliseconds: [...this.groups.entries()].filter(([key]) => key.includes(':gpu-timestamp:')).reduce((sum, [, value]) => sum + value.totalMilliseconds, 0),
+      },
+      byKindAndLabel: Object.fromEntries([...this.groups].map(([key, value]) => [key, {
+        calls: value.calls, bytes: value.bytes, totalHostMilliseconds: value.totalMilliseconds,
+        meanHostMilliseconds: value.calls ? value.totalMilliseconds / value.calls : 0,
+        durationSample: summarize(value.durations),
+      }])),
+    };
+  }
+}
+
+class ProfiledBackend implements AsyncMathBackend, AdamWBackend {
+  private readonly operations = new Map<string, { calls: number; inputBytes: number; outputBytes: number; durations: number[]; shapes: Map<string, number> }>();
+  constructor(private readonly inner: AsyncMathBackend & AdamWBackend) {}
+  reset(): void { this.operations.clear(); }
+  private shape(name: string, shape: string): void { const item = this.operations.get(name) ?? { calls: 0, inputBytes: 0, outputBytes: 0, durations: [], shapes: new Map<string, number>() }; item.shapes.set(shape, (item.shapes.get(shape) ?? 0) + 1); this.operations.set(name, item); }
+  report() {
+    return Object.fromEntries([...this.operations].map(([name, item]) => [name, { calls: item.calls, inputBytes: item.inputBytes, outputBytes: item.outputBytes, shapeHistogram: Object.fromEntries(item.shapes), ...summarize(item.durations) }]));
+  }
+  private async measure<T>(name: string, inputBytes: number, run: () => Promise<T>, outputBytes: (value: T) => number): Promise<T> {
+    const start = performance.now();
+    try {
+      const result = await run();
+      const item = this.operations.get(name) ?? { calls: 0, inputBytes: 0, outputBytes: 0, durations: [], shapes: new Map<string, number>() };
+      item.calls += 1; item.inputBytes += inputBytes; item.outputBytes += outputBytes(result); pushBounded(item.durations, performance.now() - start, 4096, item.calls);
+      this.operations.set(name, item);
+      return result;
+    } catch (error) {
+      const item = this.operations.get(name) ?? { calls: 0, inputBytes: 0, outputBytes: 0, durations: [], shapes: new Map<string, number>() };
+      item.calls += 1; item.inputBytes += inputBytes; pushBounded(item.durations, performance.now() - start, 4096, item.calls); this.operations.set(name, item);
+      throw error;
+    }
+  }
+  matmul(a: Float32Array, b: Float32Array, r: number, k: number, c: number) { this.shape('matmul', `${r}x${k}*${k}x${c}`); return this.measure('matmul', bytes(a) + bytes(b), () => this.inner.matmul(a, b, r, k, c), bytes); }
+  batchedMatmul(a: Float32Array, b: Float32Array, n: number, r: number, k: number, c: number) { this.shape('batchedMatmul', `b${n}:${r}x${k}*${k}x${c}`); return this.measure('batchedMatmul', bytes(a) + bytes(b), () => this.inner.batchedMatmul(a, b, n, r, k, c), bytes); }
+  softmax(a: Float32Array, r: number, w: number) { this.shape('softmax', `${r}x${w}`); return this.measure('softmax', bytes(a), () => this.inner.softmax(a, r, w), bytes); }
+  gelu(a: Float32Array) { this.shape('gelu', `n=${a.length}`); return this.measure('gelu', bytes(a), () => this.inner.gelu(a), bytes); }
+  layerNorm(a: Float32Array, g: Float32Array, b: Float32Array, r: number, w: number, e?: number) { this.shape('layerNorm', `${r}x${w}`); return this.measure('layerNorm', bytes(a) + bytes(g) + bytes(b), () => this.inner.layerNorm(a, g, b, r, w, e), bytes); }
+  adamw(p: Float32Array, g: Float32Array, m: Float32Array, v: Float32Array, options: Parameters<AdamWBackend['adamw']>[4]) {
+    this.shape('adamw', `n=${p.length}`);
+    return this.measure('adamw', bytes(p) + bytes(g) + bytes(m) + bytes(v), () => this.inner.adamw(p, g, m, v, options), (result) => bytes(result.parameters) + bytes(result.firstMoment) + bytes(result.secondMoment));
+  }
+}
+
+async function sample<T>(operation: () => Promise<T>, warmups = WARMUPS, samples = SAMPLES): Promise<{ distribution: Distribution; last: T }> {
+  let last!: T;
+  for (let index = 0; index < warmups; index += 1) last = await operation();
+  const durations: number[] = [];
+  for (let index = 0; index < samples; index += 1) {
+    const started = performance.now(); last = await operation(); durations.push(performance.now() - started);
+  }
+  return { distribution: summarize(durations), last };
+}
+function makePrompt(tokenCount: number): string { return 'r'.repeat(Math.max(0, tokenCount - 1)); }
+function sameTokens(left: Int32Array, right: Int32Array): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) if (left[index] !== right[index]) return false;
+  return true;
+}
+function modelMetadata(config: ModelConfig, model: Transformer) {
+  return { ...config, parameters: model.parameterCount };
+}
+
+async function profileLatencyByPosition(
+  id: string, model: Transformer, prompt: string, generatedTokens: number,
+  backend: WebGPUBackend, collector: EventCollector,
+) {
+  const promptIds = Int32Array.from([256, ...new TextEncoder().encode(prompt)]);
+  const referenceBackend = new ProfiledBackend(backend);
+  const cachedBackend = new ProfiledBackend(backend);
+  const referenceSamples = Array.from({ length: generatedTokens }, () => [] as number[]);
+  const cachedSamples = Array.from({ length: generatedTokens }, () => [] as number[]);
+  const runReference = async () => {
+    collector.setPhase(`${id}:position-reference`);
+    const random = new Random(SEED);
+    const generated: number[] = [];
+    const durations: number[] = [];
+    for (let position = 0; position < generatedTokens; position += 1) {
+      const context = [...promptIds, ...generated].slice(-model.config.contextLength);
+      const input = Int32Array.from(context);
+      const started = performance.now();
+      const logits = await model.forwardAsync(input, { batchSize: 1, sequenceLength: input.length, trackGradients: false }, referenceBackend);
+      durations.push(performance.now() - started);
+      const offset = (input.length - 1) * model.config.vocabSize;
+      generated.push(sampleNextToken(logits.data.subarray(offset, offset + model.config.vocabSize), random, { temperature: 0 }));
+    }
+    return { generated, durations };
+  };
+  const runCached = async () => {
+    collector.setPhase(`${id}:position-cached`);
+    const random = new Random(SEED);
+    const generated: number[] = [];
+    const durations: number[] = [];
+    const cache = model.createKVCache();
+    let started = performance.now();
+    let logits = await model.prefillKVCacheAsync(promptIds, cache, cachedBackend);
+    durations.push(performance.now() - started);
+    for (let position = 0; position < generatedTokens; position += 1) {
+      const next = sampleNextToken(logits.data.subarray(logits.data.length - model.config.vocabSize), random, { temperature: 0 });
+      generated.push(next);
+      if (position + 1 < generatedTokens) {
+        started = performance.now();
+        logits = await model.forwardTokenWithCacheAsync(next, cache, cachedBackend);
+        durations.push(performance.now() - started);
+      }
+    }
+    return { generated, durations };
+  };
+  for (let index = 0; index < WARMUPS; index += 1) {
+    const reference = await runReference();
+    const cached = await runCached();
+    if (reference.generated.some((token, position) => token !== cached.generated[position])) {
+      throw new Error(`Per-position warmup token mismatch in ${id}`);
+    }
+  }
+  collector.reset(); referenceBackend.reset(); cachedBackend.reset();
+  for (let index = 0; index < SAMPLES; index += 1) {
+    let reference: Awaited<ReturnType<typeof runReference>>;
+    let cached: Awaited<ReturnType<typeof runCached>>;
+    if (index % 2 === 0) { reference = await runReference(); cached = await runCached(); }
+    else { cached = await runCached(); reference = await runReference(); }
+    for (let position = 0; position < generatedTokens; position += 1) {
+      referenceSamples[position]!.push(reference.durations[position]!);
+      cachedSamples[position]!.push(cached.durations[position]!);
+    }
+    if (reference.generated.some((token, position) => token !== cached.generated[position])) {
+      throw new Error(`Per-position generated tokens differ in ${id}, sample ${index}`);
+    }
+  }
+  return {
+    samplesPerPosition: SAMPLES,
+    reference: referenceSamples.map(summarize),
+    cached: cachedSamples.map(summarize),
+    speedupByPosition: referenceSamples.map((values, index) => summarize(values).medianMilliseconds / summarize(cachedSamples[index]!).medianMilliseconds),
+    backendOperations: { reference: referenceBackend.report(), cached: cachedBackend.report() },
+    backendEvents: collector.report(),
+    note: 'Position 0 includes prompt prefill for cached inference; subsequent cached positions measure one-token decode. Reference positions each recompute the full current context.',
+  };
+}
+
+async function profileInference(
+  id: string, config: ModelConfig, promptTokens: number, generatedTokens: number,
+  backend: WebGPUBackend, collector: EventCollector,
+) {
+  const model = new Transformer(config, SEED);
+  const generator = new Generator(model);
+  const prompt = makePrompt(promptTokens);
+  const options = { maxNewTokens: generatedTokens, temperature: 0, stopAtEos: false, seed: SEED } as const;
+  const cpuReferenceTimes: number[] = [];
+  const cpuCachedTimes: number[] = [];
+  let cpuTokensMatched = true;
+  for (let index = 0; index < WARMUPS; index += 1) {
+    generator.generate(prompt, options);
+    generator.generateCached(prompt, options);
+  }
+  for (let index = 0; index < SAMPLES; index += 1) {
+    let cpuReference: ReturnType<Generator['generate']>;
+    let cpuCached: ReturnType<Generator['generateCached']>;
+    let started = performance.now();
+    if (index % 2 === 0) {
+      cpuReference = generator.generate(prompt, options);
+      cpuReferenceTimes.push(performance.now() - started);
+      started = performance.now();
+      cpuCached = generator.generateCached(prompt, options);
+      cpuCachedTimes.push(performance.now() - started);
+    } else {
+      cpuCached = generator.generateCached(prompt, options);
+      cpuCachedTimes.push(performance.now() - started);
+      started = performance.now();
+      cpuReference = generator.generate(prompt, options);
+      cpuReferenceTimes.push(performance.now() - started);
+    }
+    cpuTokensMatched &&= sameTokens(cpuReference.tokenIds, cpuCached.tokenIds);
+  }
+  if (!cpuTokensMatched) throw new Error(`CPU generated tokens differ in inference profile ${id}`);
+
+  const referenceBackend = new ProfiledBackend(backend);
+  const cachedBackend = new ProfiledBackend(backend);
+  const referenceTimes: number[] = []; const cachedTimes: number[] = [];
+  const runReference = async (phase = `${id}:reference-generation`) => {
+    collector.setPhase(phase);
+    const start = performance.now(); const result = await generator.generateWebGPU(prompt, options, referenceBackend);
+    return { result, elapsed: performance.now() - start };
+  };
+  const runCached = async (phase = `${id}:cached-generation`) => {
+    collector.setPhase(phase);
+    const start = performance.now(); const result = await generator.generateWebGPUCached(prompt, options, cachedBackend);
+    return { result, elapsed: performance.now() - start };
+  };
+  collector.setPhase(`${id}:first-gpu-use-reference`);
+  const firstReferenceStart = performance.now();
+  const firstReference = await runReference(`${id}:first-gpu-use-reference`);
+  const firstReferenceMilliseconds = performance.now() - firstReferenceStart;
+  collector.setPhase(`${id}:first-gpu-use-cached`);
+  const firstCachedStart = performance.now();
+  const firstCached = await runCached(`${id}:first-gpu-use-cached`);
+  const firstCachedMilliseconds = performance.now() - firstCachedStart;
+  if (!sameTokens(firstReference.result.tokenIds, firstCached.result.tokenIds)) {
+    throw new Error(`First-use generated tokens differ in inference profile ${id}`);
+  }
+  const firstUseEvents = collector.report();
+  for (let i = 1; i < WARMUPS; i += 1) { await runReference(); await runCached(); }
+  collector.reset(); referenceBackend.reset(); cachedBackend.reset();
+  let matched = true;
+  for (let i = 0; i < SAMPLES; i += 1) {
+    let reference: Awaited<ReturnType<typeof runReference>>;
+    let cached: Awaited<ReturnType<typeof runCached>>;
+    if (i % 2 === 0) { reference = await runReference(); cached = await runCached(); }
+    else { cached = await runCached(); reference = await runReference(); }
+    matched &&= sameTokens(reference.result.tokenIds, cached.result.tokenIds);
+    referenceTimes.push(reference.elapsed); cachedTimes.push(cached.elapsed);
+  }
+  if (!matched) throw new Error(`Generated tokens differ in inference profile ${id}`);
+
+  const promptIds = Int32Array.from([256, ...new TextEncoder().encode(prompt)]);
+  const prefillBackend = new ProfiledBackend(backend);
+  collector.setPhase(`${id}:prompt-prefill`);
+  const prefill = await sample(async () => {
+    const cache = model.createKVCache();
+    await model.prefillKVCacheAsync(promptIds, cache, prefillBackend);
+    return cache.length;
+  });
+  const decodeBackend = new ProfiledBackend(backend);
+  collector.setPhase(`${id}:single-token-decode`);
+  const decode = await sample(async () => {
+    const cache = model.createKVCache();
+    collector.setPhase(`${id}:decode-prefill`);
+    await model.prefillKVCacheAsync(promptIds, cache, backend);
+    collector.setPhase(`${id}:single-token-decode`);
+    const started = performance.now(); await model.forwardTokenWithCacheAsync(97, cache, decodeBackend);
+    return performance.now() - started;
+  });
+  const generationBackendEvents = collector.report();
+  const latencyByPosition = await profileLatencyByPosition(id, model, prompt, generatedTokens, backend, collector);
+  const referenceSummary = summarize(referenceTimes);
+  const cachedSummary = summarize(cachedTimes);
+  const promptLength = promptIds.length;
+  const referenceAttentionPositions = Array.from({ length: generatedTokens }, (_, index) => promptLength + index);
+  const referenceAttentionElements = referenceAttentionPositions.reduce((sum, length) => sum + length * length, 0)
+    * config.numLayers * config.numHeads;
+  const cachedAttentionElements = (promptLength * promptLength
+    + Array.from({ length: Math.max(0, generatedTokens - 1) }, (_, index) => promptLength + index + 1).reduce((sum, length) => sum + length, 0))
+    * config.numLayers * config.numHeads;
+  const cacheBytesPerToken = 2 * config.numLayers * config.dModel * Float32Array.BYTES_PER_ELEMENT;
+  const cacheFinalLength = promptLength + Math.max(0, generatedTokens - 1);
+  return {
+    id, model: modelMetadata(config, model), promptTokens: promptIds.length, generatedTokens,
+    firstGpuRunForProfile: { referenceMilliseconds: firstReferenceMilliseconds, cachedMilliseconds: firstCachedMilliseconds, pipelineAndAllocationEvents: firstUseEvents },
+    cpu: { reference: summarize(cpuReferenceTimes), cached: summarize(cpuCachedTimes), speedup: summarize(cpuReferenceTimes).medianMilliseconds / summarize(cpuCachedTimes).medianMilliseconds, generatedTokensMatched: cpuTokensMatched },
+    webgpu: { reference: referenceSummary, cached: cachedSummary, speedup: referenceSummary.medianMilliseconds / cachedSummary.medianMilliseconds, generatedTokensMatched: matched },
+    reference: referenceSummary, cached: cachedSummary,
+    speedup: referenceSummary.medianMilliseconds / cachedSummary.medianMilliseconds,
+    generatedTokensMatched: matched,
+    kvCache: {
+      estimatedBytesAfterPrefill: cacheBytesPerToken * promptLength,
+      estimatedBytesAtGenerationEnd: cacheBytesPerToken * cacheFinalLength,
+      bytesPerToken: cacheBytesPerToken,
+      estimatedKWriteBytesPerGeneratedToken: cacheBytesPerToken,
+      estimatedKVCopyBytesPerDecodeTokenAtEnd: cacheBytesPerToken * cacheFinalLength,
+      theoreticalAttentionScoreElements: { reference: referenceAttentionElements, cached: cachedAttentionElements, reductionRatio: referenceAttentionElements / cachedAttentionElements },
+      theoreticalQkvTokenPositions: { reference: referenceAttentionPositions.reduce((sum, length) => sum + length, 0), cached: promptLength + Math.max(0, generatedTokens - 1) },
+      note: 'Derived from the current dense causal-attention and KV-cache algorithm; these are logical work estimates, not hardware memory-traffic counters.',
+    },
+    prefill: { endToEnd: prefill.distribution, cacheLength: prefill.last, backendOperations: prefillBackend.report() },
+    singleTokenDecode: { endToEndDecodeMilliseconds: decode.distribution, backendOperations: decodeBackend.report() },
+    latencyByGeneratedPosition: latencyByPosition,
+    backendOperations: { reference: referenceBackend.report(), cached: cachedBackend.report() },
+    backendEvents: generationBackendEvents,
+    note: 'Token equality is asserted for complete generation and each per-position trace. Single-token decode is separately measured after cache prefill.',
+  };
+}
+
+async function profileTraining(
+  id: string, config: ModelConfig, batchSize: number, sequenceLength: number,
+  backend: WebGPUBackend, collector: EventCollector,
+) {
+  const source = 'Rust futures poll a task with a context and waker. Executors schedule ready tasks and preserve ownership across suspension. '.repeat(40);
+  const dataset = new TokenDataset([source]);
+  const random = new Random(SEED);
+  const batch = dataset.sampleBatch(batchSize, sequenceLength, random);
+  const cpuModel = new Transformer(config, SEED);
+  const gpuModel = new Transformer(config, SEED);
+  const cpuOptimizer = new AdamW({ learningRate: 1e-3, maxGradientNorm: 1 });
+  const gpuOptimizer = new AdamW({ learningRate: 1e-3, maxGradientNorm: 1 });
+  const cpuForward: number[] = []; const cpuBackward: number[] = []; const cpuUpdate: number[] = []; const cpuTotal: number[] = [];
+  const gpuForward: number[] = []; const gpuBackward: number[] = []; const gpuUpdate: number[] = []; const gpuTotal: number[] = [];
+  const cpuLosses: number[] = []; const gpuLosses: number[] = [];
+  const cpuGradientNorms: number[] = []; const gpuGradientNorms: number[] = [];
+  const profiled = new ProfiledBackend(backend);
+  const cpuStep = () => {
+    const totalStart = performance.now(); cpuModel.zeroGrad();
+    let start = performance.now();
+    const logits = cpuModel.forward(batch.inputs, { batchSize, sequenceLength }); cpuForward.push(performance.now() - start);
+    const loss = crossEntropy(logits, batch.targets);
+    if (!Number.isFinite(loss.data[0])) throw new Error(`Non-finite CPU training loss in ${id}`);
+    cpuLosses.push(loss.data[0]!);
+    start = performance.now(); loss.backward(); cpuBackward.push(performance.now() - start);
+    start = performance.now(); const update = cpuOptimizer.step(cpuModel.parameters); cpuUpdate.push(performance.now() - start);
+    if (!Number.isFinite(update.gradientNorm)) throw new Error(`Non-finite CPU gradient norm in ${id}`);
+    cpuGradientNorms.push(update.gradientNorm);
+    cpuTotal.push(performance.now() - totalStart);
+  };
+  const gpuStep = async () => {
+    const totalStart = performance.now(); gpuModel.zeroGrad();
+    let start = performance.now();
+    const logits = await gpuModel.forwardAsync(batch.inputs, { batchSize, sequenceLength }, profiled); gpuForward.push(performance.now() - start);
+    const loss = crossEntropy(logits, batch.targets);
+    if (!Number.isFinite(loss.data[0])) throw new Error(`Non-finite GPU training loss in ${id}`);
+    gpuLosses.push(loss.data[0]!);
+    start = performance.now(); await loss.backwardAsync(); gpuBackward.push(performance.now() - start);
+    start = performance.now(); const update = await gpuOptimizer.stepWebGPU(gpuModel.parameters, profiled); gpuUpdate.push(performance.now() - start);
+    if (!Number.isFinite(update.gradientNorm)) throw new Error(`Non-finite GPU gradient norm in ${id}`);
+    gpuGradientNorms.push(update.gradientNorm);
+    const elapsed = performance.now() - totalStart;
+    gpuTotal.push(elapsed);
+    return elapsed;
+  };
+  cpuStep();
+  collector.setPhase(`${id}:first-gpu-training-step`);
+  const firstGpuStepMilliseconds = await gpuStep();
+  const firstGpuStepEvents = collector.report();
+  for (let i = 1; i < WARMUPS; i += 1) { cpuStep(); await gpuStep(); }
+  cpuForward.length = 0; cpuBackward.length = 0; cpuUpdate.length = 0; cpuTotal.length = 0;
+  gpuForward.length = 0; gpuBackward.length = 0; gpuUpdate.length = 0; gpuTotal.length = 0;
+  cpuLosses.length = 0; gpuLosses.length = 0; cpuGradientNorms.length = 0; gpuGradientNorms.length = 0;
+  collector.reset(); profiled.reset(); collector.setPhase(`${id}:gpu-training`);
+  for (let i = 0; i < SAMPLES; i += 1) {
+    if (i % 2 === 0) { cpuStep(); await gpuStep(); }
+    else { await gpuStep(); cpuStep(); }
+  }
+  const parameterBytes = gpuModel.parameters.reduce((sum, parameter) => sum + parameter.tensor.data.byteLength, 0);
+  const attentionScoreBytesPerLayer = batchSize * config.numHeads * sequenceLength * sequenceLength * Float32Array.BYTES_PER_ELEMENT;
+  const cpu = { forward: summarize(cpuForward), backward: summarize(cpuBackward), optimizerUpdate: summarize(cpuUpdate), totalStep: summarize(cpuTotal), tokensPerSecond: batchSize * sequenceLength / (summarize(cpuTotal).medianMilliseconds / 1000), meanLoss: cpuLosses.reduce((sum, value) => sum + value, 0) / cpuLosses.length, meanGradientNorm: cpuGradientNorms.reduce((sum, value) => sum + value, 0) / cpuGradientNorms.length };
+  const gpu = { forward: summarize(gpuForward), backward: summarize(gpuBackward), optimizerUpdate: summarize(gpuUpdate), totalStep: summarize(gpuTotal), tokensPerSecond: batchSize * sequenceLength / (summarize(gpuTotal).medianMilliseconds / 1000), meanLoss: gpuLosses.reduce((sum, value) => sum + value, 0) / gpuLosses.length, meanGradientNorm: gpuGradientNorms.reduce((sum, value) => sum + value, 0) / gpuGradientNorms.length, backendOperations: profiled.report(), backendEvents: collector.report() };
+  return { id, model: modelMetadata(config, gpuModel), batchSize, sequenceLength, firstGpuStep: { milliseconds: firstGpuStepMilliseconds, pipelineAndAllocationEvents: firstGpuStepEvents }, cpu, gpu, memory: { kvCacheBytes: 0, parameterBytes, gradientBytes: parameterBytes, optimizerStateBytes: parameterBytes * 2, inputTokenBytes: batch.inputs.byteLength + batch.targets.byteLength, attentionScoreBytesPerLayer, estimatedAttentionScoreBytesAllLayers: attentionScoreBytesPerLayer * config.numLayers, activationMemory: 'not directly observable from the current Tensor API; attention-score estimate is reported separately' } };
+}
+
+export async function runWebGPUProfileSuite(
+  onProgress?: (progress: WebGPUProfileProgress) => void,
+): Promise<Record<string, unknown>> {
+  const events = new EventCollector();
+  const backend = await WebGPUBackend.create({ onProfileEvent: events.onEvent, enableGpuTimestamps: true });
+  const started = performance.now();
+  const inference: unknown[] = [];
+  const training: unknown[] = [];
+  const failures: { profile: string; error: string }[] = [];
+  const trainingProfiles = [
+    ...([1, 2, 4, 8] as const).map((batchSize) => [batchSize, 64] as const),
+    ...([16, 64, 128, 256] as const).map((sequenceLength) => [1, sequenceLength] as const),
+  ];
+  const totalProfiles = 4 + MODEL_PROFILES.length + trainingProfiles.length + MODEL_PROFILES.slice(1).length;
+  let completedProfiles = 0;
+  const profileStarted = (profile: string): void => {
+    onProgress?.({ profile, completedProfiles, totalProfiles, status: 'running' });
+  };
+  const profileFinished = (profile: string, error?: string): void => {
+    completedProfiles += 1;
+    onProgress?.({
+      profile, completedProfiles, totalProfiles,
+      status: error === undefined ? 'complete' : 'failed',
+      ...(error === undefined ? {} : { error }),
+    });
+  };
+  try {
+    // Sequence scaling: one fixed small model, increasing prompt lengths, fixed output length.
+    for (const promptTokens of [16, 64, 128, 256]) {
+      const id = `sequence-${promptTokens}`;
+      profileStarted(id);
+      let errorMessage: string | undefined;
+      try { inference.push(await profileInference(id, BASE_CONFIG, promptTokens, 16, backend, events)); }
+      catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
+      profileFinished(id, errorMessage);
+    }
+    // Model scaling: same 32-token prompt and 16-token generation across model sizes.
+    for (const profile of MODEL_PROFILES) {
+      const id = `model-${profile.id}`;
+      profileStarted(id);
+      let errorMessage: string | undefined;
+      try { inference.push(await profileInference(id, profile.config, 32, 16, backend, events)); }
+      catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
+      profileFinished(id, errorMessage);
+    }
+    // Independent batch, sequence, and model scaling sweeps; CPU and WebGPU use identical model seeds and sampled batch.
+    for (const [batchSize, sequenceLength] of trainingProfiles) {
+      const id = `training-b${batchSize}-s${sequenceLength}`;
+      profileStarted(id);
+      let errorMessage: string | undefined;
+      try { training.push(await profileTraining(id, BASE_CONFIG, batchSize, sequenceLength, backend, events)); }
+      catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
+      profileFinished(id, errorMessage);
+    }
+    for (const profile of MODEL_PROFILES.slice(1)) {
+      const id = `training-model-${profile.id}`;
+      profileStarted(id);
+      let errorMessage: string | undefined;
+      try { training.push(await profileTraining(id, profile.config, 1, 64, backend, events)); }
+      catch (error) { errorMessage = error instanceof Error ? error.message : String(error); failures.push({ profile: id, error: errorMessage }); }
+      profileFinished(id, errorMessage);
+    }
+    const pool = backend.bufferPool;
+    if (pool.leasedCount !== 0 || pool.leasedByteLength !== 0) {
+      failures.push({ profile: 'resource-lifecycle', error: `GPU buffer pool retained ${pool.leasedCount} leases / ${pool.leasedByteLength} bytes after profiling` });
+    }
+    const adapterInfo = (backend.adapter as GPUAdapter & { info?: { vendor?: string; architecture?: string; device?: string; description?: string } }).info;
+    const timestampQuery = backend.adapter.features.has('timestamp-query');
+    return {
+      schemaVersion: 1,
+      status: failures.length === 0 ? 'passed' : 'partial',
+      environment: {
+        userAgent: navigator.userAgent, platform: navigator.platform,
+        hardwareConcurrency: navigator.hardwareConcurrency || null,
+        adapter: { vendor: adapterInfo?.vendor ?? 'not exposed', architecture: adapterInfo?.architecture ?? 'not exposed', device: adapterInfo?.device ?? 'not exposed', description: adapterInfo?.description ?? 'not exposed' },
+        limits: { maxBufferSize: backend.device.limits.maxBufferSize, maxStorageBufferBindingSize: backend.device.limits.maxStorageBufferBindingSize, maxComputeWorkgroupsPerDimension: backend.device.limits.maxComputeWorkgroupsPerDimension, maxComputeInvocationsPerWorkgroup: backend.device.limits.maxComputeInvocationsPerWorkgroup },
+        features: { timestampQueryAvailable: timestampQuery, timestampQueryEnabled: backend.gpuTimestampsEnabled, reason: backend.gpuTimestampsEnabled ? 'Timestamp queries enabled; compute-pass GPU durations are collected separately from host timings.' : timestampQuery ? 'The adapter advertises timestamp-query, but device creation with the feature failed; profiling continued without GPU timestamps.' : 'The adapter does not expose timestamp-query, so shader-only GPU durations are unavailable.' },
+      },
+      methodology: { seed: SEED, warmupSamples: WARMUPS, measuredSamples: SAMPLES, order: 'CPU and GPU training alternate execution order; reference/cached inference alternates order; only the first small-model inference profile measures backend cold-start pipeline creation', timing: 'performance.now host elapsed; backend events distinguish writeBuffer call, submit call, readback copy submit, mapAsync wait and optional GPU timestamps', outliers: 'No samples discarded', eventStorage: 'Bounded deterministic reservoir: at most 128 duration samples per backend-event key and 4096 per operation; aggregate counts and byte totals remain exact', correctness: 'Reference and cached generated token IDs compared exactly; training checks finite loss and gradient norms' },
+      workloadMatrix: {
+        inferenceSequence: [16, 64, 128, 256].map((promptTokens) => ({ promptTokens, generatedTokens: 16, model: 'small' })),
+        inferenceModels: MODEL_PROFILES.map((profile) => ({ id: profile.id, ...profile.config, promptTokens: 32, generatedTokens: 16 })),
+        trainingBatchScaling: [1, 2, 4, 8].map((batchSize) => ({ batchSize, sequenceLength: 64, model: 'small' })),
+        trainingSequenceScaling: [16, 64, 128, 256].map((sequenceLength) => ({ batchSize: 1, sequenceLength, model: 'small' })),
+        trainingModelScaling: MODEL_PROFILES.map((profile) => ({ model: profile.id, dModel: profile.config.dModel, layers: profile.config.numLayers, batchSize: 1, sequenceLength: 64 })),
+      },
+      inference, training,
+      memory: { poolAcquireCount: pool.acquireCount, poolReuseCount: pool.reuseCount, poolCreatedCount: pool.createdCount, leasedBuffers: pool.leasedCount, leasedBytes: pool.leasedByteLength, peakLeasedBytes: pool.peakLeasedByteLength, cachedBytes: pool.cachedByteLength, note: 'GPU API does not expose total physical device memory usage; values cover RustMind buffer-pool accounting only.' },
+      correctness: { allInferenceProfilesMatched: inference.every((item) => (item as { generatedTokensMatched?: boolean }).generatedTokensMatched === true && (item as { cpu?: { generatedTokensMatched?: boolean } }).cpu?.generatedTokensMatched === true), finiteTrainingMetrics: training.length === 10, noOutstandingGpuBufferLeases: pool.leasedCount === 0 && pool.leasedByteLength === 0 },
+      failures,
+      durationMilliseconds: performance.now() - started,
+      limitations: [
+        'Timestamp queries add query-resolve and mapping work; use them to compare kernel execution, not as an uninstrumented end-to-end latency baseline.',
+        'Queue-submit duration is host submit-call time, not GPU completion time.',
+        'writeBuffer duration measures the host API call; browser-internal transfer completion is not observable here.',
+        'mapAsync wait includes queue completion and mapping readiness; it is not pure readback-copy time.',
+        'Backend operation dimensions are not currently emitted as per-call shape histograms; aggregate input/output bytes and operation counts are reported. QK and attention-times-V are both represented by batched matmul in the current interface and cannot be reliably distinguished without adding semantic labels in Transformer.',
+        'Per-position cached position 0 includes prefill; positions 1 onward are steady-state single-token decodes. Reference positions recompute the full context.',
+        'Peak memory is buffer-pool leased bytes, not total browser/GPU allocation or driver memory.',
+        'Training forward/backward host durations include async backend waits; operation-level GPU timings remain unavailable without timestamp queries.',
+      ],
+    };
+  } finally {
+    await backend.dispose();
+  }
+}

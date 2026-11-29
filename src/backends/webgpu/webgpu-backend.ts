@@ -9,7 +9,18 @@ import {
   SOFTMAX_SHADER,
 } from './shaders.js';
 
+export interface WebGPUProfileEvent {
+  readonly kind: 'upload' | 'queue-submit' | 'readback-copy' | 'map-wait' | 'buffer-acquire' | 'buffer-release' | 'pipeline-create' | 'gpu-timestamp';
+  readonly label: string;
+  readonly durationMilliseconds: number;
+  readonly bytes?: number;
+  readonly reused?: boolean;
+}
+
 export interface WebGPUBackendOptions {
+  /** Optional, bounded-by-caller diagnostic event sink. Omit for zero event collection. */
+  readonly onProfileEvent?: (event: WebGPUProfileEvent) => void;
+  readonly enableGpuTimestamps?: boolean;
   readonly powerPreference?: GPUPowerPreference;
   readonly forceFallbackAdapter?: boolean;
   readonly onDeviceLost?: (reason: GPUDeviceLostReason, message: string) => void;
@@ -57,11 +68,17 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
   private disposePromise: Promise<void> | undefined;
   private activePipelineCreations = 0;
   private readonly pipelineWaiters: (() => void)[] = [];
+  private readonly pendingTimestampReads = new Map<GPUBuffer, { label: string; querySet: GPUQuerySet; resolveBuffer: GPUBuffer; readbackBuffer: GPUBuffer }>();
 
-  private constructor(adapter: GPUAdapter, device: GPUDevice) {
+  private constructor(
+    adapter: GPUAdapter,
+    device: GPUDevice,
+    private readonly onProfileEvent?: (event: WebGPUProfileEvent) => void,
+    readonly gpuTimestampsEnabled = false,
+  ) {
     this.adapter = adapter;
     this.device = device;
-    this.bufferPool = new GpuBufferPool(device);
+    this.bufferPool = new GpuBufferPool(device, 128 * 1024 * 1024, 4, onProfileEvent !== undefined);
   }
 
   static async create(options: WebGPUBackendOptions = {}): Promise<WebGPUBackend> {
@@ -78,8 +95,21 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
       throw new Error('No compatible WebGPU adapter was found');
     }
 
-    const device = await adapter.requestDevice();
-    const backend = new WebGPUBackend(adapter, device);
+    let gpuTimestampsEnabled = options.enableGpuTimestamps === true
+      && options.onProfileEvent !== undefined
+      && adapter.features.has('timestamp-query');
+    let device: GPUDevice;
+    if (gpuTimestampsEnabled) {
+      try {
+        device = await adapter.requestDevice({ requiredFeatures: ['timestamp-query'] });
+      } catch {
+        gpuTimestampsEnabled = false;
+        device = await adapter.requestDevice();
+      }
+    } else {
+      device = await adapter.requestDevice();
+    }
+    const backend = new WebGPUBackend(adapter, device, options.onProfileEvent, gpuTimestampsEnabled);
 
     void device.lost.then((info) => {
       backend.lost = true;
@@ -131,7 +161,7 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     return this.withBuffers(async (track) => {
       const leftBuffer = track(this.upload(left, 'matmul-left'));
       const rightBuffer = track(this.upload(right, 'matmul-right'));
-      const output = track(this.bufferPool.acquire(
+      const output = track(this.acquireBuffer(
         batchCount * rows * columns * Float32Array.BYTES_PER_ELEMENT,
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
         'matmul-output',
@@ -147,12 +177,12 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
         ],
       });
       const encoder = this.device.createCommandEncoder({ label: 'matmul-encoder' });
-      const pass = encoder.beginComputePass();
+      const compute = this.beginComputePass(encoder, 'matmul');
+      const pass = compute.pass;
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, bindGroup);
       pass.dispatchWorkgroups(Math.ceil(columns / 16), Math.ceil(rows / 16), batchCount);
-      pass.end();
-      this.device.queue.submit([encoder.finish()]);
+      this.finishComputePass(encoder, pass, 'matmul', compute, output);
       return this.read(output, batchCount * rows * columns);
     });
   }
@@ -184,12 +214,12 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
         ],
       });
       const encoder = this.device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
+      const compute = this.beginComputePass(encoder, 'softmax');
+      const pass = compute.pass;
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, bindGroup);
       pass.dispatchWorkgroups(rows);
-      pass.end();
-      this.device.queue.submit([encoder.finish()]);
+      this.finishComputePass(encoder, pass, 'softmax', compute, output);
       return this.read(output, input.length);
     });
   }
@@ -219,12 +249,12 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
         ],
       });
       const encoder = this.device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
+      const compute = this.beginComputePass(encoder, 'gelu');
+      const pass = compute.pass;
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, bindGroup);
       pass.dispatchWorkgroups(Math.ceil(input.length / 256));
-      pass.end();
-      this.device.queue.submit([encoder.finish()]);
+      this.finishComputePass(encoder, pass, 'gelu', compute, output);
       return this.read(output, input.length);
     });
   }
@@ -279,12 +309,12 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
         ],
       });
       const encoder = this.device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
+      const compute = this.beginComputePass(encoder, 'layerNorm');
+      const pass = compute.pass;
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, bindGroup);
       pass.dispatchWorkgroups(rows);
-      pass.end();
-      this.device.queue.submit([encoder.finish()]);
+      this.finishComputePass(encoder, pass, 'layerNorm', compute, output);
       return this.read(output, input.length);
     });
   }
@@ -365,12 +395,12 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
         ],
       });
       const encoder = this.device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
+      const compute = this.beginComputePass(encoder, 'adamw');
+      const pass = compute.pass;
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, bindGroup);
       pass.dispatchWorkgroups(Math.ceil(length / 256));
-      pass.end();
-      this.device.queue.submit([encoder.finish()]);
+      this.finishComputePass(encoder, pass, 'adamw', compute, parameterBuffer);
       const [updatedParameters, updatedFirst, updatedSecond] = await Promise.all([
         this.read(parameterBuffer, length),
         this.read(firstBuffer, length),
@@ -423,6 +453,7 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
       let pipeline: GPUComputePipeline | undefined;
       let creationError: unknown;
 
+      const pipelineStarted = this.onProfileEvent === undefined ? 0 : performance.now();
       try {
         const module = this.device.createShaderModule({ code, label: `${name}-shader` });
         pipeline = await this.device.createComputePipelineAsync({
@@ -449,6 +480,7 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
       }
 
       this.assertUsable();
+      if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'pipeline-create', label: name, durationMilliseconds: performance.now() - pipelineStarted });
       return pipeline;
     });
 
@@ -476,31 +508,33 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
     label: string,
     usage = GPUBufferUsage.STORAGE,
   ): GPUBuffer {
-    const buffer = this.bufferPool.acquire(values.byteLength, usage | GPUBufferUsage.COPY_DST, label);
-
+    const buffer = this.acquireBuffer(values.byteLength, usage | GPUBufferUsage.COPY_DST, label);
+    const started = this.onProfileEvent === undefined ? 0 : performance.now();
     try {
       this.device.queue.writeBuffer(buffer, 0, toBytes(values));
+      if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'upload', label, durationMilliseconds: performance.now() - started, bytes: values.byteLength });
       return buffer;
     } catch (error) {
-      this.bufferPool.release(buffer);
+      this.release(buffer);
       throw error;
     }
   }
 
   private uniform(values: ArrayBufferView): GPUBuffer {
-    const buffer = this.bufferPool.acquire(values.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-
+    const buffer = this.acquireBuffer(values.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 'uniform');
+    const started = this.onProfileEvent === undefined ? 0 : performance.now();
     try {
       this.device.queue.writeBuffer(buffer, 0, toBytes(values));
+      if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'upload', label: 'uniform', durationMilliseconds: performance.now() - started, bytes: values.byteLength });
       return buffer;
     } catch (error) {
-      this.bufferPool.release(buffer);
+      this.release(buffer);
       throw error;
     }
   }
 
   private output(length: number, label: string): GPUBuffer {
-    return this.bufferPool.acquire(
+    return this.acquireBuffer(
       length * Float32Array.BYTES_PER_ELEMENT,
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
       label,
@@ -514,12 +548,27 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       label: 'rustmind-readback',
     });
+    if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-acquire', label: 'readback', durationMilliseconds: 0, bytes: byteLength, reused: false });
+    const timestamp = this.gpuTimestampsEnabled ? this.pendingTimestampReads.get(buffer) : undefined;
+    if (timestamp !== undefined) this.pendingTimestampReads.delete(buffer);
 
     try {
       const encoder = this.device.createCommandEncoder();
       encoder.copyBufferToBuffer(buffer, 0, readback, 0, byteLength);
-      this.device.queue.submit([encoder.finish()]);
-      await readback.mapAsync(GPUMapMode.READ);
+      const copyStarted = this.onProfileEvent === undefined ? 0 : performance.now();
+      this.submit(encoder.finish(), 'readback-copy');
+      if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'readback-copy', label: 'readback', durationMilliseconds: performance.now() - copyStarted, bytes: byteLength });
+      const mapStarted = this.onProfileEvent === undefined ? 0 : performance.now();
+      await Promise.all([
+        readback.mapAsync(GPUMapMode.READ),
+        ...(timestamp === undefined ? [] : [timestamp.readbackBuffer.mapAsync(GPUMapMode.READ)]),
+      ]);
+      if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'map-wait', label: 'readback-mapAsync', durationMilliseconds: performance.now() - mapStarted, bytes: byteLength });
+      if (timestamp !== undefined) {
+        const ticks = new BigUint64Array(timestamp.readbackBuffer.getMappedRange().slice(0));
+        const elapsedNanoseconds = ticks[1]! - ticks[0]!;
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'gpu-timestamp', label: timestamp.label, durationMilliseconds: Number(elapsedNanoseconds) / 1_000_000 });
+      }
       const values = new Float32Array(readback.getMappedRange().slice(0));
       assertFiniteArray(values, 'GPU output');
       return values;
@@ -529,7 +578,23 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
       }
 
       readback.destroy();
+      if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-release', label: 'readback', durationMilliseconds: 0, bytes: byteLength });
+      if (timestamp !== undefined) {
+        if (timestamp.readbackBuffer.mapState === 'mapped') timestamp.readbackBuffer.unmap();
+        timestamp.readbackBuffer.destroy();
+        timestamp.resolveBuffer.destroy();
+        timestamp.querySet.destroy();
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-release', label: 'timestamp-readback', durationMilliseconds: 0, bytes: 16 });
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-release', label: 'timestamp-resolve', durationMilliseconds: 0, bytes: 16 });
+      }
     }
+  }
+
+  private acquireBuffer(size: number, usage: GPUBufferUsageFlags, label: string): GPUBuffer {
+    const previousReuseCount = this.onProfileEvent === undefined ? 0 : this.bufferPool.reuseCount;
+    const buffer = this.bufferPool.acquire(size, usage, label);
+    if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-acquire', label, durationMilliseconds: 0, bytes: buffer.size, reused: this.bufferPool.reuseCount > previousReuseCount });
+    return buffer;
   }
 
   private async withBuffers<T>(
@@ -552,7 +617,99 @@ export class WebGPUBackend implements AsyncMathBackend, AdamWBackend {
 
   private release(...buffers: GPUBuffer[]): void {
     for (const buffer of buffers) {
-      this.bufferPool.release(buffer);
+      const pendingTimestamp = this.gpuTimestampsEnabled ? this.pendingTimestampReads.get(buffer) : undefined;
+      if (pendingTimestamp !== undefined) {
+        this.pendingTimestampReads.delete(buffer);
+        pendingTimestamp.resolveBuffer.destroy();
+        pendingTimestamp.readbackBuffer.destroy();
+        pendingTimestamp.querySet.destroy();
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-release', label: 'timestamp-readback', durationMilliseconds: 0, bytes: 16 });
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-release', label: 'timestamp-resolve', durationMilliseconds: 0, bytes: 16 });
+      }
+      if (this.onProfileEvent !== undefined) {
+        const bytes = buffer.size;
+        this.bufferPool.release(buffer);
+        this.emitProfile({ kind: 'buffer-release', label: buffer.label || 'buffer', durationMilliseconds: 0, bytes });
+      } else {
+        this.bufferPool.release(buffer);
+      }
+    }
+  }
+
+  private beginComputePass(encoder: GPUCommandEncoder, label: string): {
+    pass: GPUComputePassEncoder;
+    timestamp?: { label: string; querySet: GPUQuerySet; resolveBuffer: GPUBuffer; readbackBuffer: GPUBuffer };
+  } {
+    if (!this.gpuTimestampsEnabled) return { pass: encoder.beginComputePass() };
+    const querySet = this.device.createQuerySet({ type: 'timestamp', count: 2 });
+    let resolveBuffer: GPUBuffer | undefined;
+    let readbackBuffer: GPUBuffer | undefined;
+    try {
+      resolveBuffer = this.device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+        label: 'rustmind-timestamp-resolve',
+      });
+      readbackBuffer = this.device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        label: 'rustmind-timestamp-readback',
+      });
+      return {
+        pass: encoder.beginComputePass({ timestampWrites: {
+          querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1,
+        } }),
+        timestamp: { label, querySet, resolveBuffer, readbackBuffer },
+      };
+    } catch (error) {
+      resolveBuffer?.destroy();
+      readbackBuffer?.destroy();
+      querySet.destroy();
+      throw error;
+    }
+  }
+
+  private finishComputePass(
+    encoder: GPUCommandEncoder,
+    pass: GPUComputePassEncoder,
+    label: string,
+    compute: ReturnType<WebGPUBackend['beginComputePass']>,
+    timestampTarget: GPUBuffer,
+  ): void {
+    pass.end();
+    if (compute.timestamp !== undefined) {
+      try {
+        encoder.resolveQuerySet(compute.timestamp.querySet, 0, 2, compute.timestamp.resolveBuffer, 0);
+        encoder.copyBufferToBuffer(compute.timestamp.resolveBuffer, 0, compute.timestamp.readbackBuffer, 0, 16);
+        this.pendingTimestampReads.set(timestampTarget, compute.timestamp);
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-acquire', label: 'timestamp-readback', durationMilliseconds: 0, bytes: 16, reused: false });
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-acquire', label: 'timestamp-resolve', durationMilliseconds: 0, bytes: 16, reused: false });
+        this.submit(encoder.finish(), label);
+      } catch (error) {
+        this.pendingTimestampReads.delete(timestampTarget);
+        compute.timestamp.resolveBuffer.destroy();
+        compute.timestamp.readbackBuffer.destroy();
+        compute.timestamp.querySet.destroy();
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-release', label: 'timestamp-readback', durationMilliseconds: 0, bytes: 16 });
+        if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'buffer-release', label: 'timestamp-resolve', durationMilliseconds: 0, bytes: 16 });
+        throw error;
+      }
+      return;
+    }
+    this.submit(encoder.finish(), label);
+  }
+
+  private submit(commandBuffer: GPUCommandBuffer, label: string): void {
+    const started = this.onProfileEvent === undefined ? 0 : performance.now();
+    this.device.queue.submit([commandBuffer]);
+    if (this.onProfileEvent !== undefined) this.emitProfile({ kind: 'queue-submit', label, durationMilliseconds: performance.now() - started });
+  }
+
+  private emitProfile(event: WebGPUProfileEvent): void {
+    try {
+      this.onProfileEvent?.(event);
+    } catch {
+      // Diagnostic callbacks must never alter backend execution semantics.
     }
   }
 

@@ -5,11 +5,17 @@ export class GpuBufferPool {
   private disposePromise: Promise<void> | undefined;
   private readonly idleWaiters: (() => void)[] = [];
   private cachedBytes = 0;
+  private totalAcquireCount = 0;
+  private totalReuseCount = 0;
+  private totalCreatedCount = 0;
+  private peakLeasedBytes = 0;
+  private leasedBytes = 0;
 
   constructor(
     private readonly device: GPUDevice,
     private readonly maxCachedBytes = 128 * 1024 * 1024,
     private readonly maxBuffersPerBucket = 4,
+    private readonly trackMetrics = false,
   ) {
     if (!Number.isSafeInteger(maxCachedBytes) || maxCachedBytes < 0) {
       throw new RangeError('maxCachedBytes must be a non-negative safe integer');
@@ -33,17 +39,25 @@ export class GpuBufferPool {
     const key = `${alignedSize}:${usage}`;
     const bucket = this.available.get(key);
     const reused = bucket?.pop();
-
+    let buffer: GPUBuffer;
     if (reused !== undefined) {
       this.cachedBytes -= reused.size;
+      if (this.trackMetrics) this.totalReuseCount += 1;
+      buffer = reused;
+    } else {
+      buffer = this.device.createBuffer({
+        size: alignedSize,
+        usage,
+        ...(label === undefined ? {} : { label }),
+      });
+      if (this.trackMetrics) this.totalCreatedCount += 1;
     }
-
-    const buffer = reused ?? this.device.createBuffer({
-      size: alignedSize,
-      usage,
-      ...(label === undefined ? {} : { label }),
-    });
+    if (this.trackMetrics) this.totalAcquireCount += 1;
     this.leased.add(buffer);
+    if (this.trackMetrics) {
+      this.leasedBytes += buffer.size;
+      this.peakLeasedBytes = Math.max(this.peakLeasedBytes, this.leasedBytes);
+    }
     return buffer;
   }
 
@@ -51,6 +65,7 @@ export class GpuBufferPool {
     if (!this.leased.delete(buffer)) {
       throw new Error('Attempted to release a GPU buffer that is not leased by this pool');
     }
+    if (this.trackMetrics) this.leasedBytes -= buffer.size;
 
     if (this.disposed) {
       buffer.destroy();
@@ -106,4 +121,10 @@ export class GpuBufferPool {
   get cachedByteLength(): number {
     return this.cachedBytes;
   }
+
+  get acquireCount(): number { return this.totalAcquireCount; }
+  get reuseCount(): number { return this.totalReuseCount; }
+  get createdCount(): number { return this.totalCreatedCount; }
+  get peakLeasedByteLength(): number { return this.peakLeasedBytes; }
+  get leasedByteLength(): number { return this.leasedBytes; }
 }

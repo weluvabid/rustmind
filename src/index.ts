@@ -28,7 +28,7 @@ export type { DecodedCheckpoint } from './persistence/checkpoint.js';
 export { CheckpointStore } from './persistence/checkpoint-store.js';
 export type { StoredCheckpoint } from './persistence/checkpoint-store.js';
 export { WebGPUBackend } from './backends/webgpu/webgpu-backend.js';
-export type { WebGPUBackendOptions, GpuAdamWOptions } from './backends/webgpu/webgpu-backend.js';
+export type { WebGPUBackendOptions, WebGPUProfileEvent, GpuAdamWOptions } from './backends/webgpu/webgpu-backend.js';
 
 export { evaluateConceptCoverage } from './evaluation/concept-coverage.js';
 export type { ConceptCoverageResult } from './evaluation/concept-coverage.js';

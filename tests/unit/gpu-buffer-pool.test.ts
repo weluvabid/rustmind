@@ -77,3 +77,34 @@ test('GPU buffer pool enforces its idle-memory budget', async () => {
   assert.equal(pool.cachedByteLength, 8);
   await pool.dispose();
 });
+
+test('GPU buffer pool exposes allocation, reuse and peak lease accounting', () => {
+  const device = {
+    createBuffer({ size, usage }: { size: number; usage: number }) {
+      return createBufferMock(size, usage);
+    },
+  } as unknown as GPUDevice;
+  const pool = new GpuBufferPool(device, 128 * 1024 * 1024, 4, true);
+  const first = pool.acquire(8, 1);
+  const second = pool.acquire(12, 1);
+
+  assert.equal(pool.acquireCount, 2);
+  assert.equal(pool.createdCount, 2);
+  assert.equal(pool.reuseCount, 0);
+  assert.equal(pool.leasedByteLength, 20);
+  assert.equal(pool.peakLeasedByteLength, 20);
+
+  pool.release(first);
+  pool.release(second);
+  const reused = pool.acquire(8, 1);
+
+  assert.equal(reused, first);
+  assert.equal(pool.acquireCount, 3);
+  assert.equal(pool.createdCount, 2);
+  assert.equal(pool.reuseCount, 1);
+  assert.equal(pool.leasedByteLength, 8);
+
+  pool.release(reused);
+  assert.equal(pool.leasedByteLength, 0);
+  assert.equal(pool.peakLeasedByteLength, 20);
+});
