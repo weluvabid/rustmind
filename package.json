@@ -28,10 +28,10 @@
     "@webgpu/types": "0.1.64"
   },
   "devDependencies": {
-    "@types/node": "22.15.30",
-    "ml-matrix": "6.12.1",
-    "tsx": "4.19.4",
-    "typescript": "5.8.3"
+    "@types/node": "26.6.11",
+    "ml-matrix": "6.15.1",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2"
   },
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
