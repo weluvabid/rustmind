@@ -15,6 +15,7 @@
     "test": "pnpm build && node ./scripts/test.mjs",
     "benchmark": "tsx benchmarks/run.ts",
     "check": "pnpm format:check && pnpm typecheck && pnpm test && pnpm corpus:audit",
+    "lint": "eslint .",
     "prepare": "sh ./scripts/install-hooks.sh",
     "precommit": "pnpm check",
     "corpus:audit": "tsx scripts/audit-corpus.ts",

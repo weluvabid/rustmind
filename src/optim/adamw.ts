@@ -1,4 +1,5 @@
 import { NamedParameter } from '../nn/parameter.js';
+import { calculateGradientClipScale, summarizeGradients, validateMomentShape } from './gradient-utils.js';
 
 export interface AdamWConfig {
   readonly learningRate: number;
@@ -118,53 +119,8 @@ export class AdamW {
       throw new RangeError('AdamW requires at least one parameter');
     }
 
-    const names = new Set<string>();
-    let squaredNorm = 0;
-    let hasGradient = false;
-
-    for (const parameter of parameters) {
-      if (names.has(parameter.name)) {
-        throw new Error(`Duplicate optimizer parameter name: ${parameter.name}`);
-      }
-
-      names.add(parameter.name);
-      const gradient = parameter.tensor.grad;
-
-      if (gradient === undefined) {
-        continue;
-      }
-
-      hasGradient = true;
-
-      if (gradient.length !== parameter.tensor.size) {
-        throw new RangeError(`Gradient shape mismatch for ${parameter.name}`);
-      }
-
-      for (let index = 0; index < gradient.length; index += 1) {
-        const value = gradient[index]!;
-
-        if (!Number.isFinite(value)) {
-          throw new RangeError(`Non-finite gradient in ${parameter.name} at ${index}`);
-        }
-
-        squaredNorm += value * value;
-      }
-    }
-
-    if (!hasGradient) {
-      throw new Error('AdamW received no parameter gradients');
-    }
-
-    const gradientNorm = Math.sqrt(squaredNorm);
-
-    if (!Number.isFinite(gradientNorm)) {
-      throw new RangeError('Global gradient norm is non-finite');
-    }
-
-    const clipScale =
-      this.maxGradientNorm === undefined || gradientNorm <= this.maxGradientNorm
-        ? 1
-        : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
+    const { active, gradientNorm } = summarizeGradients(parameters);
+    const clipScale = calculateGradientClipScale(gradientNorm, this.maxGradientNorm);
     const nextStep = this.stepCount + 1;
     const firstCorrection = 1 - this.beta1 ** nextStep;
     const secondCorrection = 1 - this.beta2 ** nextStep;
@@ -183,13 +139,7 @@ export class AdamW {
       second: Float32Array;
     }[] = [];
 
-    for (const { name, tensor } of parameters) {
-      const gradient = tensor.grad;
-
-      if (gradient === undefined) {
-        continue;
-      }
-
+    for (const { name, tensor, gradient } of active) {
       const previous = this.moments.get(name);
       const first = new Float32Array(tensor.size);
       const second = new Float32Array(tensor.size);
@@ -197,11 +147,8 @@ export class AdamW {
       const previousFirst = previous?.first;
       const previousSecond = previous?.second;
 
-      if (
-        previous !== undefined &&
-        (previous.first.length !== tensor.size || previous.second.length !== tensor.size)
-      ) {
-        throw new RangeError(`Optimizer state shape mismatch for ${name}`);
+      if (previous !== undefined) {
+        validateMomentShape(name, tensor.size, previous.first, previous.second);
       }
 
       for (let index = 0; index < tensor.size; index += 1) {
@@ -241,10 +188,7 @@ export class AdamW {
     if (this.learningRate * this.weightDecay > 1) {
       throw new RangeError('learningRate * weightDecay must not exceed 1');
     }
-    const clipScale =
-      this.maxGradientNorm === undefined || gradientNorm <= this.maxGradientNorm
-        ? 1
-        : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
+    const clipScale = calculateGradientClipScale(gradientNorm, this.maxGradientNorm);
     return { step: this.stepCount + 1, gradientNorm, clipScale };
   }
 
@@ -274,55 +218,8 @@ export class AdamW {
       throw new RangeError('learningRate * weightDecay must not exceed 1');
     }
 
-    const names = new Set<string>();
-    const active: { name: string; tensor: NamedParameter['tensor']; gradient: Float32Array }[] = [];
-    let squaredNorm = 0;
-    let totalSize = 0;
-
-    for (const parameter of parameters) {
-      if (names.has(parameter.name)) {
-        throw new Error(`Duplicate optimizer parameter name: ${parameter.name}`);
-      }
-
-      names.add(parameter.name);
-      const gradient = parameter.tensor.grad;
-
-      if (gradient === undefined) {
-        continue;
-      }
-
-      if (gradient.length !== parameter.tensor.size) {
-        throw new RangeError(`Gradient shape mismatch for ${parameter.name}`);
-      }
-
-      for (let index = 0; index < gradient.length; index += 1) {
-        const value = gradient[index]!;
-
-        if (!Number.isFinite(value)) {
-          throw new RangeError(`Non-finite gradient in ${parameter.name} at ${index}`);
-        }
-
-        squaredNorm += value * value;
-      }
-
-      active.push({ name: parameter.name, tensor: parameter.tensor, gradient });
-      totalSize += parameter.tensor.size;
-    }
-
-    if (active.length === 0) {
-      throw new Error('AdamW received no parameter gradients');
-    }
-
-    const gradientNorm = Math.sqrt(squaredNorm);
-
-    if (!Number.isFinite(gradientNorm)) {
-      throw new RangeError('Global gradient norm is non-finite');
-    }
-
-    const clipScale =
-      this.maxGradientNorm === undefined || gradientNorm <= this.maxGradientNorm
-        ? 1
-        : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
+    const { active, gradientNorm, totalSize } = summarizeGradients(parameters);
+    const clipScale = calculateGradientClipScale(gradientNorm, this.maxGradientNorm);
     const nextStep = this.stepCount + 1;
     const flatParameters = new Float32Array(totalSize);
     const optimizedApply = backend.adamwApply !== undefined;
@@ -337,11 +234,8 @@ export class AdamW {
     for (const entry of active) {
       const previous = this.moments.get(entry.name);
 
-      if (
-        previous !== undefined &&
-        (previous.first.length !== entry.tensor.size || previous.second.length !== entry.tensor.size)
-      ) {
-        throw new RangeError(`Optimizer state shape mismatch for ${entry.name}`);
+      if (previous !== undefined) {
+        validateMomentShape(entry.name, entry.tensor.size, previous.first, previous.second);
       }
 
       const end = offset + entry.tensor.size;
