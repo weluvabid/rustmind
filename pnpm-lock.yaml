@@ -110,8 +110,8 @@ importers:
   .:
     dependencies:
       '@webgpu/types':
-        specifier: 0.1.64
-        version: 0.1.64
+        specifier: 0.1.74
+        version: 0.1.74
     devDependencies:
       '@types/node':
         specifier: 22.15.30
@@ -290,8 +290,8 @@ packages:
   '@types/node@22.15.30':
     resolution: {integrity: sha512-6Q7lr06bEHdlfplU6YRbgG1SFBdlsfNC4/lX+SkhiTs0cpJkOElmWls8PxDFv4yY/xKb8Y6SO0OmSX4wgqTZbA==}
 
-  '@webgpu/types@0.1.64':
-    resolution: {integrity: sha512-84kRIAGV46LJTlJZWxShiOrNL30A+9KokD7RB3dRCIqODFjodS5tCD5yyiZ8kIReGVZSDfA3XkkwyyOIF6K62A==}
+  '@webgpu/types@0.1.74':
+    resolution: {integrity: sha512-lgiI4hbuLcI9unnm2cL/tvCaQU45dp0xcLWJh5uB/9MBGvIA4F8XIk7nSiBeg+K4xWGYwgZKn80LmERI5CxoTA==}
 
   esbuild@0.25.12:
     resolution: {integrity: sha512-bbPBYYrtZbkt6Os6FiTLCTFxvq4tt3JKall1vRwshA3fdVztsLAatFaZobhkBC8/BrPetoa0oksYoKXoG4ryJg==}
@@ -426,7 +426,7 @@ snapshots:
     dependencies:
       undici-types: 6.21.0
 
-  '@webgpu/types@0.1.64': {}
+  '@webgpu/types@0.1.74': {}
 
   esbuild@0.25.12:
     optionalDependencies:
