@@ -103,7 +103,7 @@ Generated token IDs matched exactly between reference and cached generation in a
 
 ## Corpus training run
 
-The seeded CPU experiment trained the 35,840-parameter model for 250 steps on the expanded Rust async corpus. Evaluation uses the same deterministic validation windows before and after training.
+The historical seeded CPU experiment trained the 35,840-parameter model for 250 steps on the original Rust async corpus snapshot. Evaluation uses the same deterministic validation windows before and after training.
 
 | Metric | Result |
 |---|---:|
@@ -119,7 +119,7 @@ The seeded CPU experiment trained the 35,840-parameter model for 250 steps on th
 | Validation perplexity | 273.95 → 19.89 |
 | Checkpoint size | 436,582 bytes |
 
-The run configuration and complete metrics are stored in `experiments/results/rust-async-cpu-training.json` and can be reproduced with `pnpm experiment:cpu -- 250`.
+At the time of this run the corpus contained 28 training documents, 8 validation documents and 10 held-out questions. The current corpus has expanded to 61 / 20 / 34 respectively; the historical result is retained as a reproducible baseline and was not rerun against the expanded corpus. The run configuration and complete metrics are stored in `experiments/results/rust-async-cpu-training.json` and can be reproduced with `pnpm experiment:cpu -- 250`.
 
 ## Device-resident WebGPU training
 
