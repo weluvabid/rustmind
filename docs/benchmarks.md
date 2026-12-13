@@ -100,7 +100,6 @@ Generated token IDs matched exactly between reference and cached generation in a
 - No GPU buffer leases remained outstanding after the benchmark suite.
 - Peak leased buffer-pool memory was 11.62 MB; 87.10 MB remained cached in the pool after the run.
 
-
 ## Corpus training run
 
 The historical seeded CPU experiment trained the 35,840-parameter model for 250 steps on the original Rust async corpus snapshot. Evaluation uses the same deterministic validation windows before and after training.
@@ -119,7 +118,7 @@ The historical seeded CPU experiment trained the 35,840-parameter model for 250 
 | Validation perplexity | 273.95 → 19.89 |
 | Checkpoint size | 436,582 bytes |
 
-At the time of this run the corpus contained 28 training documents, 8 validation documents and 10 held-out questions. The current corpus has expanded to 61 / 20 / 34 respectively; the historical result is retained as a reproducible baseline and was not rerun against the expanded corpus. The run configuration and complete metrics are stored in `experiments/results/rust-async-cpu-training.json` and can be reproduced with `pnpm experiment:cpu -- 250`.
+This run used the 28-document training and 8-document validation snapshot available at the time, with 10 held-out questions. Its configuration and complete metrics are stored in `experiments/results/rust-async-cpu-training.json`; reproduce the run with `pnpm experiment:cpu -- 250`.
 
 ## Device-resident WebGPU training
 

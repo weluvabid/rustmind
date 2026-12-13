@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark light">
-    <title>RustMind · Browser-native language model</title>
+    <title>RustMind · Browser Transformer</title>
     <style>
       :root { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #e7e7e7; background: #101010; font-synthesis: none; }
       * { box-sizing: border-box; }
@@ -69,7 +69,7 @@
 
       <section class="panel" aria-labelledby="evaluation-heading">
         <h2 id="evaluation-heading">Held-out evaluation</h2>
-        <p class="muted">Greedy generation against all 34 held-out questions. Scoring uses exact normalized expected-concept phrases; it is a transparent lexical regression metric, not a semantic judge.</p>
+        <p class="muted">Greedy generation against all 34 held-out questions. Scoring reports macro question coverage and micro concept coverage using normalized expected-concept phrase matching.</p>
         <div class="row"><button id="evaluate" type="button" disabled>Evaluate test set</button><span id="evaluation-progress-label" class="muted">Not evaluated</span></div>
         <progress id="evaluation-progress" max="34" value="0" style="margin-top:14px"></progress>
         <div class="stats">

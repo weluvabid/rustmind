@@ -1,8 +1,8 @@
 /**
  * A device-resident FP32 tensor.
  *
- * GPU tensors are deliberately separate from the eager CPU Tensor/autograd type:
- * they own a WebGPU buffer and never trigger implicit readback.
+ * GPU tensors own WebGPU buffers independently of the eager CPU Tensor/autograd
+ * representation. Readback occurs only through explicit backend operations.
  */
 export class GpuTensor {
   readonly size: number;

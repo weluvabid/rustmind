@@ -2,7 +2,7 @@
   "name": "rustmind",
   "version": "0.1.0",
   "private": false,
-  "description": "A browser-native language model built from first principles, with a custom tensor engine and WebGPU kernels.",
+  "description": "A from-scratch TypeScript Transformer with a CPU tensor engine, reverse-mode autograd, WebGPU training and browser inference.",
   "type": "module",
   "packageManager": "pnpm@12.0.0",
   "engines": {

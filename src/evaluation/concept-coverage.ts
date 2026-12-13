@@ -11,7 +11,7 @@ function normalizeConcept(value: string): string {
     .replace(/\s+/gu, ' ');
 }
 
-/** Exact normalized phrase coverage; this is a lexical baseline, not a semantic evaluator. */
+/** Measures exact normalized expected-phrase coverage in generated text. */
 export function evaluateConceptCoverage(
   generatedText: string,
   expectedConcepts: readonly string[],

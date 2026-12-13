@@ -1,12 +1,39 @@
 # RustMind
 
-**A language model, built from first principles.**
+**A from-scratch Transformer system in TypeScript, with CPU and WebGPU execution.**
 
-RustMind is a TypeScript implementation of a decoder-only Transformer trained on a curated Rust async and futures corpus. It includes a CPU tensor engine, reverse-mode automatic differentiation, WebGPU compute, AdamW optimization, autoregressive generation and checkpoint persistence.
+RustMind implements the complete path from byte-level tokenization and tensor operations to automatic differentiation, Transformer training, autoregressive inference and checkpoint persistence. Its browser runtime trains and runs the model on-device, with WebGPU acceleration and a dedicated worker.
 
-## Model
+## Architecture
 
-The default model is a pre-LayerNorm decoder-only Transformer:
+```text
+Corpus
+  └─ JSONL validation and source-aware splits
+       └─ Byte tokenizer and deterministic dataset windows
+            └─ Transformer
+                 ├─ Tensor engine
+                 ├─ Reverse-mode autograd
+                 ├─ AdamW and learning-rate schedule
+                 └─ Training loop
+                      ├─ CPU reference execution
+                      └─ WebGPU execution
+                           ├─ GPU tensor and command lifecycle
+                           ├─ WGSL compute kernels
+                           ├─ GPU autograd
+                           └─ Device-resident optimizer state
+
+Inference
+  ├─ CPU autoregressive generation
+  └─ WebGPU generation with per-layer KV caching
+
+Persistence
+  ├─ Versioned binary checkpoints
+  └─ Browser IndexedDB store
+```
+
+## Model configuration
+
+The default model is a pre-LayerNorm decoder-only Transformer.
 
 | Configuration | Value |
 |---|---:|
@@ -22,22 +49,66 @@ The default model is a pre-LayerNorm decoder-only Transformer:
 | Output projection | Tied token embeddings |
 | Parameters | 859,392 |
 
-The model starts with seeded random parameters and learns through next-token prediction.
+The model starts from seeded random parameters and learns through next-token prediction.
 
-## Implemented components
+## Core capabilities
 
-- **Tokenizer:** UTF-8 byte encoding with BOS, EOS, PAD and UNK token IDs.
-- **Corpus:** JSONL parsing, schema validation, source provenance, source-disjoint training/validation/test splits and an automated leakage audit.
-- **Tensor engine:** Contiguous Float32 storage, broadcasting, matrix multiplication, batched matrix multiplication, reshape, permutation, embedding lookup and reductions.
-- **Autograd:** Dynamic computation graph, reverse-mode differentiation and gradient accumulation.
-- **Transformer:** Token and position embeddings, causal multi-head attention, feed-forward blocks, GELU, residual connections and tied embeddings.
-- **Training:** Deterministic batches, next-token cross-entropy, gradient clipping, AdamW and learning-rate scheduling.
-- **WebGPU:** Tiled and batched matrix multiplication, softmax, GELU, LayerNorm, GPU-resident inference, a GPU reverse-mode autograd graph, and persistent device-resident Transformer parameters, gradients and AdamW moments during training. Global gradient norm and clipping are computed on the GPU; each training step reads back only the loss and norm scalars.
-- **Inference:** CPU and WebGPU autoregressive generation with temperature, top-k sampling and incremental per-layer KV caching.
-- **Persistence:** Versioned binary checkpoints, optimizer/RNG state restoration and IndexedDB storage.
-- **Evaluation:** Validation loss/perplexity and normalized phrase coverage for held-out questions, with phrase-boundary matching and macro/micro aggregation.
+### Tokenization and data
 
-## Benchmark highlights
+- UTF-8 byte-level tokenizer with BOS, EOS, PAD and UNK token IDs.
+- JSONL corpus parsing and schema validation.
+- Source provenance and canonical source separation across training, validation and test splits.
+- Deterministic dataset packing and window sampling.
+- Automated corpus audit for globally unique record IDs, split source separation and duplicate normalized training/validation documents.
+
+### Tensor engine and automatic differentiation
+
+- Contiguous Float32 tensor storage.
+- Broadcasting, matrix multiplication, batched matrix multiplication, reshape, permutation, embedding lookup and reductions.
+- Dynamic computation graphs and reverse-mode differentiation.
+- Gradient accumulation across model parameters.
+
+### Transformer and training
+
+- Token and positional embeddings.
+- Causal multi-head self-attention.
+- Pre-LayerNorm blocks, residual connections and GELU feed-forward layers.
+- Tied token embeddings.
+- Next-token cross-entropy training.
+- Deterministic batches, gradient clipping, AdamW and learning-rate scheduling.
+
+### WebGPU compute
+
+- WGSL compute kernels for tiled and batched matrix multiplication, softmax, GELU and LayerNorm.
+- GPU tensor storage with explicit backend ownership and buffer lifecycle.
+- Reverse-mode GPU autograd.
+- Device-resident Transformer parameters, gradients and AdamW moments throughout training.
+- GPU-side global gradient norm reduction and clipping.
+- Per-step scalar readback for loss and gradient norm.
+- GPU-resident autoregressive inference with incremental KV caching.
+
+### Inference and persistence
+
+- CPU and WebGPU autoregressive generation.
+- Temperature and top-k sampling.
+- Incremental per-layer key/value caches.
+- Versioned binary checkpoints containing model, optimizer, training-step and random-generator state.
+- Checkpoint restoration and browser IndexedDB storage.
+
+## Browser runtime
+
+The browser demo runs the model in a dedicated module worker. The worker owns the model, WebGPU device, training loop and checkpoint store; the main thread remains available for interaction.
+
+The demo supports:
+
+- Training with configurable step counts and live loss and gradient-norm metrics.
+- Cancellation between training steps.
+- Text generation from an editable prompt.
+- Held-out question evaluation with macro question coverage and micro concept coverage.
+- Saving, restoring and exporting portable `.rmckpt` checkpoints.
+- Local checkpoint persistence through IndexedDB.
+
+## Performance
 
 Benchmarks were collected on a Mac Studio M4 Max using Chrome 160 and an Apple Metal 3 WebGPU adapter. The profile suite used three warm-up samples and 20 measured samples per workload.
 
@@ -49,7 +120,9 @@ Benchmarks were collected on a Mac Studio M4 Max using Chrome 160 and an Apple M
 
 GPU-resident KV-cached inference generated 16 tokens from a 256-token prompt in 26.3 ms, compared with 2,151.1 ms for full-context reference generation. All seven inference profiles produced exact reference/cached token matches.
 
-A historical reproducible 250-step CPU training run on the original 28-document corpus reduced validation loss from 5.6129 to 2.9903 and validation perplexity from 273.95 to 19.89. The run processed 15,150 training tokens and 4,513 validation tokens with a 35,840-parameter model. The current corpus has since expanded to 61 training documents, 20 validation documents and 34 held-out questions; the historical metric is retained as a fixed baseline, not presented as a measurement on the expanded data. See [the benchmark report](docs/benchmarks.md) for the run details and the full WebGPU training and inference matrices.
+The historical seeded 250-step CPU training run on the original 28-document corpus reduced validation loss from 5.6129 to 2.9903 and validation perplexity from 273.95 to 19.89. It processed 15,150 training tokens and 4,513 validation tokens with a 35,840-parameter model. The run configuration and measurements are preserved as a reproducible baseline. The current corpus snapshot is described in [the corpus guide](corpus/README.md).
+
+See [the benchmark report](docs/benchmarks.md) for the test environment, workload matrices, numerical comparisons, memory measurements and experiment details.
 
 ## Requirements
 
@@ -64,7 +137,9 @@ pnpm install
 pnpm check
 ```
 
-## Audit the corpus
+`pnpm check` runs TypeScript type-checking, the test suite and the corpus audit.
+
+## Corpus audit
 
 ```bash
 pnpm corpus:audit
@@ -72,11 +147,9 @@ pnpm corpus:audit
 
 The audit checks globally unique record IDs, source separation across all three splits and duplicate normalized documents between training and validation. A failing audit exits with a non-zero status and is included in `pnpm check`.
 
-## Run the CPU benchmark
+See [the corpus guide](corpus/README.md) for the data schema, split policy and evaluation metric.
 
-```bash
-pnpm benchmark
-```
+## CPU training experiment
 
 Run the seeded corpus training experiment and save its metrics to `experiments/results/rust-async-cpu-training.json`:
 
@@ -84,22 +157,20 @@ Run the seeded corpus training experiment and save its metrics to `experiments/r
 pnpm experiment:cpu -- 250
 ```
 
-The benchmark reports the runtime, random seed, CPU matrix multiplication latency, model parameter count, training-step loss, gradient norm, elapsed time and throughput.
+The report includes the runtime, random seed, CPU matrix multiplication latency, model parameter count, training-step loss, gradient norm, elapsed time and throughput.
 
-## Run the browser training demo
+## Browser training demo
 
-Build the TypeScript modules and start the repository's static demo server:
+Build the TypeScript modules and start the static demo server:
 
 ```bash
 pnpm build
 pnpm demo:serve
 ```
 
-Open `http://127.0.0.1:4173/`. The page creates a dedicated module worker that owns the model, WebGPU device, training loop and checkpoint store. The main thread receives step metrics, can request cancellation between training steps, and can ask the worker to generate text or save/restore a checkpoint. Checkpoints stay in the browser's IndexedDB; no hosted model or inference API is used. The default demo model is intentionally small so the workflow can be exercised on a typical WebGPU device.
+Open `http://127.0.0.1:4173/`. The page creates a dedicated module worker that owns the model, WebGPU device, training loop and checkpoint store. The main thread receives step metrics, can request cancellation between training steps, and can ask the worker to generate text or save and restore a checkpoint. Checkpoints are stored in the browser's IndexedDB.
 
-The held-out evaluation button runs greedy generation for every test question and reports macro question coverage, micro concept coverage and missing rubric phrases. The evaluator is a deterministic lexical baseline: it does not establish semantic correctness and can under-score paraphrases or be gamed by keyword stuffing. The held-out question set is a repeatable regression signal, not a generalization benchmark for broad language understanding.
-
-## Run the WebGPU smoke test
+## WebGPU validation and profiling
 
 Serve the repository through a secure context:
 
@@ -110,7 +181,43 @@ python3 -m http.server 8000
 
 Open `http://localhost:8000/examples/webgpu-smoke.html`. The validation runs the WGSL kernels against the CPU reference, checks Transformer forward/backward and device-resident AdamW updates, exercises multi-step training, saves and restores an IndexedDB checkpoint, compares resumed training with an uninterrupted run, and verifies buffer release.
 
-Open `http://localhost:8000/examples/webgpu-profile-suite.html` to run the complete CPU/WebGPU workload matrix plus separate device-resident training profiles for the small, medium and large models. Use the Workload selector to run one profile in isolation; each isolated run creates a fresh backend and reports outstanding GPU buffer leases after cleanup. The JSON report includes per-profile lease checkpoints.
+Open `http://localhost:8000/examples/webgpu-profile-suite.html` to run the CPU/WebGPU workload matrix and device-resident training profiles for the small, medium and large models. The Workload selector runs an individual profile with a fresh backend and reports outstanding GPU buffer leases after cleanup. The JSON report includes per-profile lease checkpoints.
+
+## Evaluation and diagnostics
+
+Run the deterministic CPU-reference diagnostic harness:
+
+```bash
+pnpm diagnose
+```
+
+It writes `experiments/results/diagnostics.json` and exits non-zero if a required invariant fails. The report covers tokenizer round trips, corpus and token counts, next-token batch alignment, finite forward logits, per-parameter gradient coverage, optimizer parameter mutation, a fixed-batch tiny-corpus overfit experiment, greedy and sampled generation, KV-cache parity, validation loss and checkpoint round-trip integrity.
+
+The overfit experiment defaults to 300 repeated updates on one fixed sequence. Change its budget with:
+
+```bash
+RUSTMIND_DIAGNOSTIC_STEPS=600 pnpm diagnose
+```
+
+The diagnostic harness uses the CPU reference implementation and a fresh tiny model for the overfit experiment. Its report includes seeds, model dimensions, intermediate overfit losses and generated samples.
+
+### Export and inspect a browser checkpoint
+
+In the browser demo, select a saved checkpoint under **Checkpoints** and choose **Export selected**. The `.rmckpt` file contains model weights, optimizer moments, training step, random-generator state and model/trainer configuration.
+
+Inspect a checkpoint locally:
+
+```bash
+pnpm diagnose:checkpoint -- ./rustmind-demo.rmckpt
+```
+
+An optional second argument selects the JSON report path:
+
+```bash
+pnpm diagnose:checkpoint -- ./rustmind-demo.rmckpt ./experiments/results/checkpoint-23k.json
+```
+
+The report includes checkpoint metadata, training and validation loss on the repository corpus, parameter statistics, and deterministic greedy samples with token IDs and malformed UTF-8/control-character counts.
 
 ## Project layout
 
@@ -131,69 +238,25 @@ src/
 
 tests/            Numerical, gradient, unit and integration tests
 benchmarks/       CPU benchmark entrypoint
-examples/         Worker-based browser demo, CPU/WebGPU training examples and GPU diagnostics
+examples/         Worker-based browser demo, CPU/WebGPU training and GPU diagnostics
 ```
 
 ## Design decisions
 
 - Model parameters are initialized locally from a deterministic seed.
 - The Transformer, autograd, optimizer and training loop are implemented in RustMind.
-- `ml-matrix` is used as an independent CPU reference in numerical tests.
+- `ml-matrix` provides an independent CPU reference in numerical tests.
 - CPU tensor operations provide the reference implementation.
 - WebGPU kernels provide GPU execution for the implemented operations.
 - The core library exposes a framework-independent API.
 
-## Training diagnostics
+## Limitations and future expansion
 
-Run the deterministic CPU-reference diagnostic harness before changing the model, optimizer, tokenizer, or corpus:
+The current training corpus contains 61 training documents and 20 validation documents, with 34 held-out evaluation questions. Its topic coverage and source diversity are still growing, which limits the breadth and consistency of generated output.
 
-```bash
-pnpm diagnose
-```
+The next expansion focuses on:
 
-It writes `experiments/results/diagnostics.json` and exits non-zero if a required invariant fails. The report includes tokenizer round trips, corpus/token counts, next-token batch alignment, finite forward logits, per-parameter gradient coverage, optimizer parameter mutation, a fixed-batch tiny-corpus overfit experiment, greedy/sampled generation, KV-cache parity, validation loss, and checkpoint round-trip integrity.
-
-The overfit experiment defaults to 300 repeated updates on one fixed sequence. To change its budget without editing source:
-
-```bash
-RUSTMIND_DIAGNOSTIC_STEPS=600 pnpm diagnose
-```
-
-This harness intentionally uses the CPU reference implementation and a fresh tiny model for the overfit test. It does not mutate the browser demo's in-memory model or diagnose a previously trained WebGPU checkpoint. A passing CPU report validates the reference training path; it does not establish WebGPU parity or semantic language quality. Keep the full report when comparing code changes because it includes seeds, model dimensions, intermediate overfit losses, and generated samples.
-
-
-### Export and inspect a trained browser checkpoint
-
-In the browser demo, select an existing saved checkpoint under **Checkpoints** and choose **Export selected**. This downloads a portable `.rmckpt` file containing model weights, optimizer moments, training step, random-generator state, and model/trainer configuration. Export reads the saved IndexedDB record and does not modify or restore it.
-
-Inspect that exact checkpoint locally (CPU-side diagnostics; the checkpoint is read-only):
-
-```bash
-pnpm diagnose:checkpoint -- ./rustmind-demo.rmckpt
-```
-
-An optional second argument selects the JSON report path:
-
-```bash
-pnpm diagnose:checkpoint -- ./rustmind-demo.rmckpt ./experiments/results/checkpoint-23k.json
-```
-
-The report includes checkpoint metadata, training/validation loss on the current repository corpus, parameter statistics, and deterministic greedy samples with token IDs and malformed UTF-8/control-character counts. The diagnostic does not train or mutate the imported model. CPU metrics are not a CPU/WebGPU parity test.
-
-## Training diagnostics
-
-Run the deterministic CPU-reference diagnostic harness before changing the model, optimizer, tokenizer, or corpus:
-
-```bash
-pnpm diagnose
-```
-
-It writes `experiments/results/diagnostics.json` and exits non-zero if a required invariant fails. The report includes tokenizer round trips, corpus/token counts, next-token batch alignment, finite forward logits, per-parameter gradient coverage, optimizer parameter mutation, a fixed-batch tiny-corpus overfit experiment, greedy/sampled generation, KV-cache parity, validation loss, and checkpoint round-trip integrity.
-
-The overfit experiment defaults to 300 repeated updates on one fixed sequence. To change its budget without editing source:
-
-```bash
-RUSTMIND_DIAGNOSTIC_STEPS=600 pnpm diagnose
-```
-
-This harness intentionally uses the CPU reference implementation and a fresh tiny model for the overfit test. It does not mutate the browser demo's in-memory model or diagnose a previously trained WebGPU checkpoint. A passing CPU report validates the reference training path; it does not establish WebGPU parity or semantic language quality. Keep the full report when comparing code changes because it includes seeds, model dimensions, intermediate overfit losses, and generated samples.
+- Adding high-quality, technically deep Rust async and systems material from diverse primary sources.
+- Broadening coverage across futures, executors, scheduling, lifetimes, synchronization, cancellation, pinning and related concepts.
+- Maintaining source provenance and source-disjoint training, validation and test splits.
+- Expanding held-out evaluation questions and tracking results against a stable evaluation set as the corpus grows.
