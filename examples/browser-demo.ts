@@ -1,6 +1,9 @@
 import type { TrainingWorkerRequest, TrainingWorkerResponse } from './train-worker-protocol.js';
 
-const worker = new Worker(new URL('./train-worker.js', import.meta.url), { type: 'module', name: 'rustmind-training' });
+const worker = new Worker(new URL('./train-worker.js', import.meta.url), {
+  type: 'module',
+  name: 'rustmind-training',
+});
 const $ = <T extends HTMLElement>(id: string): T => {
   const element = document.getElementById(id);
   if (element === null) throw new Error(`Missing demo element #${id}`);
@@ -35,7 +38,10 @@ const evaluationMicro = $('evaluation-micro');
 const evaluationMatched = $('evaluation-matched');
 const evaluationResults = $('evaluation-results');
 
-const pending = new Map<string, { resolve: (value: TrainingWorkerResponse) => void; reject: (error: Error) => void }>();
+const pending = new Map<
+  string,
+  { resolve: (value: TrainingWorkerResponse) => void; reject: (error: Error) => void }
+>();
 let activeRunId: string | undefined;
 let initialized = false;
 let currentStep = 0;
@@ -53,20 +59,37 @@ function setExclusiveAction(active: boolean): void {
   exportButton.disabled = disabled || checkpointSelect.options.length === 0;
 }
 
-function requestId(): string { return crypto.randomUUID(); }
+function requestId(): string {
+  return crypto.randomUUID();
+}
 function setStatus(message: string, kind: 'normal' | 'error' = 'normal'): void {
   status.textContent = message;
   status.dataset['state'] = kind;
 }
-function send(message: TrainingWorkerRequest): void { worker.postMessage(message); }
+function send(message: TrainingWorkerRequest): void {
+  worker.postMessage(message);
+}
 function request(message: TrainingWorkerRequest, id: string): Promise<TrainingWorkerResponse> {
   return new Promise((resolve, reject) => {
-    if (pending.has(id)) { reject(new Error(`Duplicate request ID '${id}'`)); return; }
+    if (pending.has(id)) {
+      reject(new Error(`Duplicate request ID '${id}'`));
+      return;
+    }
     pending.set(id, { resolve, reject });
-    try { send(message); } catch (error) { pending.delete(id); reject(error instanceof Error ? error : new Error(String(error))); }
+    try {
+      send(message);
+    } catch (error) {
+      pending.delete(id);
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
   });
 }
-function errorFrom(value: { readonly name: string; readonly message: string; readonly stack?: string; readonly cause?: string }): Error {
+function errorFrom(value: {
+  readonly name: string;
+  readonly message: string;
+  readonly stack?: string;
+  readonly cause?: string;
+}): Error {
   const error = new Error(value.message);
   error.name = value.name;
   if (value.stack !== undefined) error.stack = value.stack;
@@ -134,14 +157,18 @@ worker.addEventListener('message', (event: MessageEvent<TrainingWorkerResponse>)
   } else if (message.type === 'checkpoint-saved') {
     setStatus(`Saved checkpoint “${message.id}” · ${(message.byteLength / 1024 / 1024).toFixed(2)} MiB`);
   } else if (message.type === 'checkpoint-exported') {
-    const blob = new Blob([message.bytes.slice().buffer as ArrayBuffer], { type: 'application/vnd.rustmind.checkpoint' });
+    const blob = new Blob([message.bytes.slice().buffer as ArrayBuffer], {
+      type: 'application/vnd.rustmind.checkpoint',
+    });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
     anchor.download = `rustmind-${message.id.replace(/[^a-z0-9._-]+/giu, '_')}.rmckpt`;
     anchor.click();
     setTimeout(() => URL.revokeObjectURL(url), 30_000);
-    setStatus(`Exported checkpoint “${message.id}” · ${(message.bytes.byteLength / 1024 / 1024).toFixed(2)} MiB`);
+    setStatus(
+      `Exported checkpoint “${message.id}” · ${(message.bytes.byteLength / 1024 / 1024).toFixed(2)} MiB`,
+    );
   } else if (message.type === 'checkpoint-loaded') {
     currentStep = message.step;
     stepLabel.textContent = currentStep.toLocaleString();
@@ -238,7 +265,17 @@ generateButton.addEventListener('click', async () => {
   setExclusiveAction(true);
   try {
     const id = requestId();
-    const response = await request({ type: 'generate', requestId: id, prompt: promptInput.value, maxNewTokens: 96, temperature: 0.8, topK: 40 }, id);
+    const response = await request(
+      {
+        type: 'generate',
+        requestId: id,
+        prompt: promptInput.value,
+        maxNewTokens: 96,
+        temperature: 0.8,
+        topK: 40,
+      },
+      id,
+    );
     if (response.type !== 'generated') throw new Error('Unexpected generation response');
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error), 'error');
@@ -265,7 +302,9 @@ evaluateButton.addEventListener('click', async () => {
     evaluationProgress.value = result.questionCount;
     evaluationProgress.max = result.questionCount;
     evaluationProgressLabel.textContent = `${result.questionCount} questions · ${(response.elapsedMilliseconds / 1000).toFixed(1)} s`;
-    for (const question of [...result.perQuestion].sort((left, right) => left.score - right.score).slice(0, 8)) {
+    for (const question of [...result.perQuestion]
+      .sort((left, right) => left.score - right.score)
+      .slice(0, 8)) {
       const item = document.createElement('li');
       item.textContent = `${question.topic} · ${(question.score * 100).toFixed(0)}% · missing: ${question.missing.join(', ') || 'none'}`;
       evaluationResults.append(item);
@@ -273,13 +312,18 @@ evaluateButton.addEventListener('click', async () => {
     setStatus('Held-out evaluation complete');
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error), 'error');
-  } finally { setExclusiveAction(false); }
+  } finally {
+    setExclusiveAction(false);
+  }
 });
 
 saveButton.addEventListener('click', async () => {
   if (activeRunId !== undefined) return;
   const id = checkpointIdInput.value.trim();
-  if (id.length === 0) { setStatus('Checkpoint name cannot be empty', 'error'); return; }
+  if (id.length === 0) {
+    setStatus('Checkpoint name cannot be empty', 'error');
+    return;
+  }
   setExclusiveAction(true);
   try {
     const requestKey = requestId();
@@ -287,7 +331,9 @@ saveButton.addEventListener('click', async () => {
     await refreshCheckpoints();
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error), 'error');
-  } finally { setExclusiveAction(false); }
+  } finally {
+    setExclusiveAction(false);
+  }
 });
 
 exportButton.addEventListener('click', async () => {
@@ -295,11 +341,16 @@ exportButton.addEventListener('click', async () => {
   setExclusiveAction(true);
   try {
     const requestKey = requestId();
-    const response = await request({ type: 'checkpoint-export', requestId: requestKey, id: checkpointSelect.value }, requestKey);
+    const response = await request(
+      { type: 'checkpoint-export', requestId: requestKey, id: checkpointSelect.value },
+      requestKey,
+    );
     if (response.type !== 'checkpoint-exported') throw new Error('Unexpected checkpoint export response');
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error), 'error');
-  } finally { setExclusiveAction(false); }
+  } finally {
+    setExclusiveAction(false);
+  }
 });
 
 loadButton.addEventListener('click', async () => {
@@ -310,10 +361,18 @@ loadButton.addEventListener('click', async () => {
     await request({ type: 'checkpoint-load', requestId: requestKey, id: checkpointSelect.value }, requestKey);
   } catch (error) {
     setStatus(error instanceof Error ? error.message : String(error), 'error');
-  } finally { setExclusiveAction(false); }
+  } finally {
+    setExclusiveAction(false);
+  }
 });
 
-listButton.addEventListener('click', () => void refreshCheckpoints().catch((error: unknown) => setStatus(error instanceof Error ? error.message : String(error), 'error')));
+listButton.addEventListener(
+  'click',
+  () =>
+    void refreshCheckpoints().catch((error: unknown) =>
+      setStatus(error instanceof Error ? error.message : String(error), 'error'),
+    ),
+);
 
 void initialize().catch((error: unknown) => {
   setExclusiveAction(true);

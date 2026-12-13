@@ -53,7 +53,8 @@ export class GpuTensor {
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
-    if (this.activeBatchUses > 0) throw new Error('Cannot dispose a GPU tensor while an uncommitted command batch references it');
+    if (this.activeBatchUses > 0)
+      throw new Error('Cannot dispose a GPU tensor while an uncommitted command batch references it');
     this.disposed = true;
     await this.releaseBuffer(this.buffer);
   }

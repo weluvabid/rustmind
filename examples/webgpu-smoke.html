@@ -5,11 +5,29 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>RustMind WebGPU validation</title>
     <style>
-      :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
-      body { max-width: 64rem; margin: 3rem auto; padding: 0 1.25rem; }
-      pre { overflow: auto; padding: 1rem; border: 1px solid #8886; border-radius: .5rem; }
-      [data-state="pass"] { color: #16803c; }
-      [data-state="fail"] { color: #c33; }
+      :root {
+        color-scheme: light dark;
+        font:
+          16px/1.5 system-ui,
+          sans-serif;
+      }
+      body {
+        max-width: 64rem;
+        margin: 3rem auto;
+        padding: 0 1.25rem;
+      }
+      pre {
+        overflow: auto;
+        padding: 1rem;
+        border: 1px solid #8886;
+        border-radius: 0.5rem;
+      }
+      [data-state='pass'] {
+        color: #16803c;
+      }
+      [data-state='fail'] {
+        color: #c33;
+      }
     </style>
   </head>
   <body>
@@ -36,7 +54,7 @@
       } catch (error) {
         status.dataset.state = 'fail';
         status.textContent = 'FAIL: WebGPU validation did not complete.';
-        details.textContent = error instanceof Error ? error.stack ?? error.message : String(error);
+        details.textContent = error instanceof Error ? (error.stack ?? error.message) : String(error);
       }
     </script>
   </body>

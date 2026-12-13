@@ -83,47 +83,81 @@ export class WebGPUResidentDecoder {
     };
     try {
       const { vocabSize, dModel } = model.config;
-      const tokenEmbedding = upload(model.tokenEmbedding.data, [vocabSize, dModel], 'resident-token-embedding');
+      const tokenEmbedding = upload(
+        model.tokenEmbedding.data,
+        [vocabSize, dModel],
+        'resident-token-embedding',
+      );
       const positionEmbedding = upload(
-        model.positionEmbedding.data, [model.config.contextLength, dModel], 'resident-position-embedding',
+        model.positionEmbedding.data,
+        [model.config.contextLength, dModel],
+        'resident-position-embedding',
       );
       const tokenEmbeddingTranspose = upload(
         transpose(model.tokenEmbedding.data, vocabSize, dModel),
         [dModel, vocabSize],
         'resident-token-embedding-transpose',
       );
-      const blocks = model.blocks.map((block, index): ResidentBlock => ({
-        attentionNorm: {
-          gamma: upload(block.attentionNorm.gamma.data, [dModel], `resident-${index}-attention-gamma`),
-          beta: upload(block.attentionNorm.beta.data, [dModel], `resident-${index}-attention-beta`),
-        },
-        qkv: {
-          weight: upload(block.qkv.weight.data, [dModel, dModel * 3], `resident-${index}-qkv-weight`),
-          bias: upload(block.qkv.bias.data, [dModel * 3], `resident-${index}-qkv-bias`),
-        },
-        attentionOutput: {
-          weight: upload(block.attentionOutput.weight.data, [dModel, dModel], `resident-${index}-attention-output-weight`),
-          bias: upload(block.attentionOutput.bias.data, [dModel], `resident-${index}-attention-output-bias`),
-        },
-        feedForwardNorm: {
-          gamma: upload(block.feedForwardNorm.gamma.data, [dModel], `resident-${index}-ffn-gamma`),
-          beta: upload(block.feedForwardNorm.beta.data, [dModel], `resident-${index}-ffn-beta`),
-        },
-        feedForwardIn: {
-          weight: upload(block.feedForwardIn.weight.data, [dModel, model.config.ffnDim], `resident-${index}-ffn-in-weight`),
-          bias: upload(block.feedForwardIn.bias.data, [model.config.ffnDim], `resident-${index}-ffn-in-bias`),
-        },
-        feedForwardOut: {
-          weight: upload(block.feedForwardOut.weight.data, [model.config.ffnDim, dModel], `resident-${index}-ffn-out-weight`),
-          bias: upload(block.feedForwardOut.bias.data, [dModel], `resident-${index}-ffn-out-bias`),
-        },
-      }));
+      const blocks = model.blocks.map(
+        (block, index): ResidentBlock => ({
+          attentionNorm: {
+            gamma: upload(block.attentionNorm.gamma.data, [dModel], `resident-${index}-attention-gamma`),
+            beta: upload(block.attentionNorm.beta.data, [dModel], `resident-${index}-attention-beta`),
+          },
+          qkv: {
+            weight: upload(block.qkv.weight.data, [dModel, dModel * 3], `resident-${index}-qkv-weight`),
+            bias: upload(block.qkv.bias.data, [dModel * 3], `resident-${index}-qkv-bias`),
+          },
+          attentionOutput: {
+            weight: upload(
+              block.attentionOutput.weight.data,
+              [dModel, dModel],
+              `resident-${index}-attention-output-weight`,
+            ),
+            bias: upload(
+              block.attentionOutput.bias.data,
+              [dModel],
+              `resident-${index}-attention-output-bias`,
+            ),
+          },
+          feedForwardNorm: {
+            gamma: upload(block.feedForwardNorm.gamma.data, [dModel], `resident-${index}-ffn-gamma`),
+            beta: upload(block.feedForwardNorm.beta.data, [dModel], `resident-${index}-ffn-beta`),
+          },
+          feedForwardIn: {
+            weight: upload(
+              block.feedForwardIn.weight.data,
+              [dModel, model.config.ffnDim],
+              `resident-${index}-ffn-in-weight`,
+            ),
+            bias: upload(
+              block.feedForwardIn.bias.data,
+              [model.config.ffnDim],
+              `resident-${index}-ffn-in-bias`,
+            ),
+          },
+          feedForwardOut: {
+            weight: upload(
+              block.feedForwardOut.weight.data,
+              [model.config.ffnDim, dModel],
+              `resident-${index}-ffn-out-weight`,
+            ),
+            bias: upload(block.feedForwardOut.bias.data, [dModel], `resident-${index}-ffn-out-bias`),
+          },
+        }),
+      );
       const finalNorm = {
         gamma: upload(model.finalNorm.gamma.data, [dModel], 'resident-final-gamma'),
         beta: upload(model.finalNorm.beta.data, [dModel], 'resident-final-beta'),
       };
       const decoder = new WebGPUResidentDecoder(
-        model, backend, tokenEmbedding, positionEmbedding, tokenEmbeddingTranspose, blocks, finalNorm,
+        model,
+        backend,
+        tokenEmbedding,
+        positionEmbedding,
+        tokenEmbeddingTranspose,
+        blocks,
+        finalNorm,
       );
       decoder.resources.push(...resources);
       return decoder;
@@ -155,12 +189,14 @@ export class WebGPUResidentDecoder {
     try {
       for (let layerIndex = 0; layerIndex < this.blocks.length; layerIndex += 1) {
         const key = this.backend.createGpuTensor(
-          new Float32Array(dModel * contextLength), [dModel * contextLength],
+          new Float32Array(dModel * contextLength),
+          [dModel * contextLength],
           `resident-prefill-kv-${layerIndex}-key`,
         );
         try {
           const value = this.backend.createGpuTensor(
-            new Float32Array(dModel * contextLength), [dModel * contextLength],
+            new Float32Array(dModel * contextLength),
+            [dModel * contextLength],
             `resident-prefill-kv-${layerIndex}-value`,
           );
           nextLayers.push({ key, value });
@@ -170,55 +206,111 @@ export class WebGPUResidentDecoder {
         }
       }
 
-      const gpuTokenIds = await batch.upload(Float32Array.from(tokenIds), [sequenceLength], 'resident-prefill-token-ids');
+      const gpuTokenIds = await batch.upload(
+        Float32Array.from(tokenIds),
+        [sequenceLength],
+        'resident-prefill-token-ids',
+      );
       let hidden = await batch.embedSequence(
-        this.tokenEmbedding, this.positionEmbedding, gpuTokenIds,
-        sequenceLength, vocabSize, contextLength, dModel,
+        this.tokenEmbedding,
+        this.positionEmbedding,
+        gpuTokenIds,
+        sequenceLength,
+        vocabSize,
+        contextLength,
+        dModel,
       );
 
       for (let layerIndex = 0; layerIndex < this.blocks.length; layerIndex += 1) {
         const block = this.blocks[layerIndex]!;
         const cache = nextLayers[layerIndex]!;
         const normalized = await batch.layerNorm(
-          hidden, block.attentionNorm.gamma, block.attentionNorm.beta,
-          sequenceLength, dModel, layerNormEpsilon,
+          hidden,
+          block.attentionNorm.gamma,
+          block.attentionNorm.beta,
+          sequenceLength,
+          dModel,
+          layerNormEpsilon,
         );
         const qkvProjection = await batch.matmul(normalized, block.qkv.weight);
         const qkv = await batch.addBias(qkvProjection, block.qkv.bias, sequenceLength, dModel * 3);
         const query = await batch.splitQkvAndAppend(
-          qkv, cache.key, cache.value, sequenceLength, dModel, heads, headDimension, contextLength,
+          qkv,
+          cache.key,
+          cache.value,
+          sequenceLength,
+          dModel,
+          heads,
+          headDimension,
+          contextLength,
         );
         const scores = await batch.matmulRightStrided(
-          query, cache.key, heads, sequenceLength, headDimension, sequenceLength,
-          contextLength, headDimension * contextLength,
+          query,
+          cache.key,
+          heads,
+          sequenceLength,
+          headDimension,
+          sequenceLength,
+          contextLength,
+          headDimension * contextLength,
           [heads, sequenceLength, sequenceLength],
         );
         const scaledScores = await batch.scale(scores, 1 / Math.sqrt(headDimension));
         const attentionWeights = await batch.causalSoftmax(scaledScores, heads, sequenceLength);
         const attended = await batch.matmulRightStrided(
-          attentionWeights, cache.value, heads, sequenceLength, sequenceLength, headDimension,
-          headDimension, contextLength * headDimension,
+          attentionWeights,
+          cache.value,
+          heads,
+          sequenceLength,
+          sequenceLength,
+          headDimension,
+          headDimension,
+          contextLength * headDimension,
           [heads, sequenceLength, headDimension],
         );
         const mergedHeads = await batch.mergeHeads(attended, sequenceLength, heads, headDimension);
         const attentionProjection = await batch.matmul(mergedHeads, block.attentionOutput.weight);
-        const attentionWithBias = await batch.addBias(attentionProjection, block.attentionOutput.bias, sequenceLength, dModel);
+        const attentionWithBias = await batch.addBias(
+          attentionProjection,
+          block.attentionOutput.bias,
+          sequenceLength,
+          dModel,
+        );
         const attentionResidual = await batch.add(hidden, attentionWithBias);
 
         const feedForwardInput = await batch.layerNorm(
-          attentionResidual, block.feedForwardNorm.gamma, block.feedForwardNorm.beta,
-          sequenceLength, dModel, layerNormEpsilon,
+          attentionResidual,
+          block.feedForwardNorm.gamma,
+          block.feedForwardNorm.beta,
+          sequenceLength,
+          dModel,
+          layerNormEpsilon,
         );
         const feedForwardProjection = await batch.matmul(feedForwardInput, block.feedForwardIn.weight);
-        const feedForwardWithBias = await batch.addBias(feedForwardProjection, block.feedForwardIn.bias, sequenceLength, ffnDim);
+        const feedForwardWithBias = await batch.addBias(
+          feedForwardProjection,
+          block.feedForwardIn.bias,
+          sequenceLength,
+          ffnDim,
+        );
         const feedForwardActivated = await batch.gelu(feedForwardWithBias);
         const feedForwardOutput = await batch.matmul(feedForwardActivated, block.feedForwardOut.weight);
-        const feedForwardWithOutputBias = await batch.addBias(feedForwardOutput, block.feedForwardOut.bias, sequenceLength, dModel);
+        const feedForwardWithOutputBias = await batch.addBias(
+          feedForwardOutput,
+          block.feedForwardOut.bias,
+          sequenceLength,
+          dModel,
+        );
         hidden = await batch.add(attentionResidual, feedForwardWithOutputBias);
       }
 
       const finalNormalized = await batch.layerNorm(
-        hidden, this.finalNorm.gamma, this.finalNorm.beta, sequenceLength, dModel, layerNormEpsilon,
+        hidden,
+        this.finalNorm.gamma,
+        this.finalNorm.beta,
+        sequenceLength,
+        dModel,
+        layerNormEpsilon,
       );
       const finalToken = await batch.lastRow(finalNormalized, sequenceLength, dModel);
       const logits = await batch.matmul(finalToken, this.tokenEmbeddingTranspose);
@@ -228,10 +320,12 @@ export class WebGPUResidentDecoder {
       this.cacheLayers.push(...nextLayers);
       this.cacheLength = sequenceLength;
       cacheCommitted = true;
-      const retired = await Promise.allSettled(previous.flatMap((layer) => [
-        layer.key.dispose(), layer.value.dispose(),
-      ]));
-      const retirementErrors = retired.flatMap((entry) => entry.status === 'rejected' ? [entry.reason] : []);
+      const retired = await Promise.allSettled(
+        previous.flatMap((layer) => [layer.key.dispose(), layer.value.dispose()]),
+      );
+      const retirementErrors = retired.flatMap((entry) =>
+        entry.status === 'rejected' ? [entry.reason] : [],
+      );
       if (retirementErrors.length > 0) {
         throw new AggregateError(retirementErrors, 'Failed to retire the previous resident KV cache');
       }
@@ -239,12 +333,15 @@ export class WebGPUResidentDecoder {
     } catch (error) {
       await batch.dispose();
       if (!cacheCommitted) {
-        const cleanup = await Promise.allSettled(nextLayers.flatMap((layer) => [
-          layer.key.dispose(), layer.value.dispose(),
-        ]));
-        const cleanupErrors = cleanup.flatMap((entry) => entry.status === 'rejected' ? [entry.reason] : []);
+        const cleanup = await Promise.allSettled(
+          nextLayers.flatMap((layer) => [layer.key.dispose(), layer.value.dispose()]),
+        );
+        const cleanupErrors = cleanup.flatMap((entry) => (entry.status === 'rejected' ? [entry.reason] : []));
         if (cleanupErrors.length > 0) {
-          throw new AggregateError([error, ...cleanupErrors], 'Resident prefill failed and cache cleanup was incomplete');
+          throw new AggregateError(
+            [error, ...cleanupErrors],
+            'Resident prefill failed and cache cleanup was incomplete',
+          );
         }
       }
       throw error;
@@ -270,49 +367,104 @@ export class WebGPUResidentDecoder {
     const batch = this.backend.createCommandBatch();
     try {
       let hidden = await batch.embedding(
-        this.tokenEmbedding, this.positionEmbedding, tokenId, position,
-        vocabSize, contextLength, dModel,
+        this.tokenEmbedding,
+        this.positionEmbedding,
+        tokenId,
+        position,
+        vocabSize,
+        contextLength,
+        dModel,
       );
 
       for (let layerIndex = 0; layerIndex < this.blocks.length; layerIndex += 1) {
         const block = this.blocks[layerIndex]!;
         const cache = this.cacheLayers[layerIndex]!;
         const normalized = await batch.layerNorm(
-          hidden, block.attentionNorm.gamma, block.attentionNorm.beta, 1, dModel, layerNormEpsilon,
+          hidden,
+          block.attentionNorm.gamma,
+          block.attentionNorm.beta,
+          1,
+          dModel,
+          layerNormEpsilon,
         );
         const qkvProjection = await batch.matmul(normalized, block.qkv.weight);
         const qkv = await batch.addBias(qkvProjection, block.qkv.bias, 1, dModel * 3);
         const query = await batch.appendKV(
-          qkv, cache.key, cache.value, position, dModel, heads, headDimension, contextLength,
+          qkv,
+          cache.key,
+          cache.value,
+          position,
+          dModel,
+          heads,
+          headDimension,
+          contextLength,
         );
         const scores = await batch.matmulRightStrided(
-          query, cache.key, heads, 1, headDimension, nextLength,
-          contextLength, headDimension * contextLength, [heads, nextLength],
+          query,
+          cache.key,
+          heads,
+          1,
+          headDimension,
+          nextLength,
+          contextLength,
+          headDimension * contextLength,
+          [heads, nextLength],
         );
         const scaledScores = await batch.scale(scores, 1 / Math.sqrt(headDimension));
         const attentionWeights = await batch.softmax(scaledScores);
         const attended = await batch.matmulRightStrided(
-          attentionWeights, cache.value, heads, 1, nextLength, headDimension,
-          headDimension, contextLength * headDimension, [1, dModel],
+          attentionWeights,
+          cache.value,
+          heads,
+          1,
+          nextLength,
+          headDimension,
+          headDimension,
+          contextLength * headDimension,
+          [1, dModel],
         );
         const attentionProjection = await batch.matmul(attended, block.attentionOutput.weight);
-        const attentionWithBias = await batch.addBias(attentionProjection, block.attentionOutput.bias, 1, dModel);
+        const attentionWithBias = await batch.addBias(
+          attentionProjection,
+          block.attentionOutput.bias,
+          1,
+          dModel,
+        );
         const attentionResidual = await batch.add(hidden, attentionWithBias);
 
         const feedForwardInput = await batch.layerNorm(
-          attentionResidual, block.feedForwardNorm.gamma, block.feedForwardNorm.beta,
-          1, dModel, layerNormEpsilon,
+          attentionResidual,
+          block.feedForwardNorm.gamma,
+          block.feedForwardNorm.beta,
+          1,
+          dModel,
+          layerNormEpsilon,
         );
         const feedForwardProjection = await batch.matmul(feedForwardInput, block.feedForwardIn.weight);
-        const feedForwardWithBias = await batch.addBias(feedForwardProjection, block.feedForwardIn.bias, 1, ffnDim);
+        const feedForwardWithBias = await batch.addBias(
+          feedForwardProjection,
+          block.feedForwardIn.bias,
+          1,
+          ffnDim,
+        );
         const feedForwardActivated = await batch.gelu(feedForwardWithBias);
         const feedForwardOutput = await batch.matmul(feedForwardActivated, block.feedForwardOut.weight);
-        const feedForwardWithOutputBias = await batch.addBias(feedForwardOutput, block.feedForwardOut.bias, 1, dModel);
+        const feedForwardWithOutputBias = await batch.addBias(
+          feedForwardOutput,
+          block.feedForwardOut.bias,
+          1,
+          dModel,
+        );
         hidden = await batch.add(attentionResidual, feedForwardWithOutputBias);
       }
 
       const finalNormalized = await batch.layerNorm(
-        hidden, this.finalNorm.gamma, this.finalNorm.beta, 1, dModel, layerNormEpsilon,
+        hidden,
+        this.finalNorm.gamma,
+        this.finalNorm.beta,
+        1,
+        dModel,
+        layerNormEpsilon,
       );
       const logits = await batch.matmul(finalNormalized, this.tokenEmbeddingTranspose);
       const result = await batch.commitAndRead(logits, 'resident-transformer-decode');
@@ -332,8 +484,9 @@ export class WebGPUResidentDecoder {
       ...this.resources.splice(0),
     ];
     const results = await Promise.allSettled(tensors.map((tensor) => tensor.dispose()));
-    const errors = results.flatMap((result) => result.status === 'rejected' ? [result.reason] : []);
-    if (errors.length > 0) throw new AggregateError(errors, 'Failed to dispose resident decoder GPU resources');
+    const errors = results.flatMap((result) => (result.status === 'rejected' ? [result.reason] : []));
+    if (errors.length > 0)
+      throw new AggregateError(errors, 'Failed to dispose resident decoder GPU resources');
   }
 
   private assertUsable(): void {

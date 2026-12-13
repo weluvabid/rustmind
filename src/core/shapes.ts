@@ -75,10 +75,7 @@ export function broadcastShape(a: readonly number[], b: readonly number[]): numb
   return result;
 }
 
-export function broadcastOffset(
-  coordinates: readonly number[],
-  targetShape: readonly number[],
-): number {
+export function broadcastOffset(coordinates: readonly number[], targetShape: readonly number[]): number {
   const rankOffset = coordinates.length - targetShape.length;
   let offset = 0;
   let stride = 1;

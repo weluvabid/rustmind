@@ -1,0 +1,19 @@
+# Dependencies and generated output
+node_modules/
+dist/
+build/
+target/
+coverage/
+out/
+
+# Package-manager generated lockfile
+pnpm-lock.yaml
+
+# Source data and generated experiment artifacts
+corpus/**/*.jsonl
+experiments/results/
+*.rmckpt
+
+# Tooling caches
+.prettier-cache
+.cache/

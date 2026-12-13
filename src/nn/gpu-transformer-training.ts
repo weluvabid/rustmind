@@ -20,11 +20,13 @@ async function computeGradientNormFromReadback(
   model: Transformer,
   parameterValues: ReadonlyMap<string, GpuValue>,
 ): Promise<number> {
-  const gradients = await Promise.all(model.parameters.map((entry) => {
-    const value = parameterValues.get(entry.name);
-    if (value === undefined) throw new Error(`Missing GPU gradient target: ${entry.name}`);
-    return graph.readGradient(value);
-  }));
+  const gradients = await Promise.all(
+    model.parameters.map((entry) => {
+      const value = parameterValues.get(entry.name);
+      if (value === undefined) throw new Error(`Missing GPU gradient target: ${entry.name}`);
+      return graph.readGradient(value);
+    }),
+  );
   let squaredNorm = 0;
   for (let index = 0; index < model.parameters.length; index += 1) {
     const parameter = model.parameters[index]!;
@@ -61,16 +63,24 @@ export async function computeTransformerGradientsWebGPU(
   const { vocabSize, dModel, numHeads, contextLength, ffnDim, layerNormEpsilon } = model.config;
   const expectedTokenCount = batchSize * sequenceLength;
 
-  if (!Number.isSafeInteger(batchSize) || batchSize <= 0
-    || !Number.isSafeInteger(sequenceLength) || sequenceLength <= 0 || sequenceLength > contextLength
-    || tokenIds.length !== expectedTokenCount || targets.length !== expectedTokenCount) {
+  if (
+    !Number.isSafeInteger(batchSize) ||
+    batchSize <= 0 ||
+    !Number.isSafeInteger(sequenceLength) ||
+    sequenceLength <= 0 ||
+    sequenceLength > contextLength ||
+    tokenIds.length !== expectedTokenCount ||
+    targets.length !== expectedTokenCount
+  ) {
     throw new RangeError('GPU Transformer training token dimensions do not match the model configuration');
   }
   for (let index = 0; index < expectedTokenCount; index += 1) {
     const token = tokenIds[index]!;
     const target = targets[index]!;
     if (!Number.isInteger(token) || token < 0 || token >= vocabSize) {
-      throw new RangeError(`GPU Transformer input token ${token} at index ${index} is outside vocabulary range`);
+      throw new RangeError(
+        `GPU Transformer input token ${token} at index ${index} is outside vocabulary range`,
+      );
     }
     if (!Number.isInteger(target) || target < 0 || target >= vocabSize) {
       throw new RangeError(`GPU Transformer target ${target} at index ${index} is outside vocabulary range`);
@@ -85,14 +95,18 @@ export async function computeTransformerGradientsWebGPU(
   try {
     for (const parameter of model.parameters) {
       const resident = options.parameterTensors?.get(parameter.name);
-      const deviceTensor = resident ?? backend.createGpuTensor(
-        parameter.tensor.data,
-        parameter.tensor.shape,
-        `training-parameter:${parameter.name}`,
-      );
+      const deviceTensor =
+        resident ??
+        backend.createGpuTensor(
+          parameter.tensor.data,
+          parameter.tensor.shape,
+          `training-parameter:${parameter.name}`,
+        );
       if (resident === undefined) ownedParameterTensors.push(deviceTensor);
-      if (deviceTensor.size !== parameter.tensor.size
-        || deviceTensor.shape.some((dimension, index) => dimension !== parameter.tensor.shape[index])) {
+      if (
+        deviceTensor.size !== parameter.tensor.size ||
+        deviceTensor.shape.some((dimension, index) => dimension !== parameter.tensor.shape[index])
+      ) {
         throw new RangeError(`Resident GPU parameter shape mismatch for ${parameter.name}`);
       }
       parameterValues.set(parameter.name, graph.variable(deviceTensor, true));
@@ -128,11 +142,8 @@ export async function computeTransformerGradientsWebGPU(
       dModel,
     );
 
-    const linear = async (
-      input: GpuValue,
-      weight: GpuValue,
-      bias: GpuValue,
-    ): Promise<GpuValue> => graph.biasAdd(await graph.matmul(input, weight), bias);
+    const linear = async (input: GpuValue, weight: GpuValue, bias: GpuValue): Promise<GpuValue> =>
+      graph.biasAdd(await graph.matmul(input, weight), bias);
 
     for (let layer = 0; layer < model.blocks.length; layer += 1) {
       const block = model.blocks[layer]!;
@@ -211,20 +222,23 @@ export async function computeTransformerGradientsWebGPU(
         detachedGradients.push(tensor);
       }
 
-      const gradientNorm = backend.globalGradientNormDevice === undefined
-        ? await computeGradientNormFromReadback(graph, model, parameterValues)
-        : await backend.globalGradientNormDevice([...gradientTensors.values()]);
+      const gradientNorm =
+        backend.globalGradientNormDevice === undefined
+          ? await computeGradientNormFromReadback(graph, model, parameterValues)
+          : await backend.globalGradientNormDevice([...gradientTensors.values()]);
       if (!Number.isFinite(gradientNorm) || gradientNorm < 0) {
         throw new RangeError('GPU global gradient norm is non-finite');
       }
       return { loss: lossValue, gradientNorm, gradients: new Map(), gradientTensors };
     }
 
-    const gradientArrays = await Promise.all(model.parameters.map((entry) => {
-      const value = parameterValues.get(entry.name);
-      if (value === undefined) throw new Error(`Missing GPU gradient target: ${entry.name}`);
-      return graph.readGradient(value);
-    }));
+    const gradientArrays = await Promise.all(
+      model.parameters.map((entry) => {
+        const value = parameterValues.get(entry.name);
+        if (value === undefined) throw new Error(`Missing GPU gradient target: ${entry.name}`);
+        return graph.readGradient(value);
+      }),
+    );
     const gradients = new Map<string, Float32Array>();
     let squaredNorm = 0;
     for (let index = 0; index < model.parameters.length; index += 1) {
@@ -245,16 +259,19 @@ export async function computeTransformerGradientsWebGPU(
     const gradientNorm = Math.sqrt(squaredNorm);
     if (!Number.isFinite(gradientNorm)) throw new RangeError('GPU global gradient norm is non-finite');
     return { loss: lossValue, gradientNorm, gradients };
-
   } catch (error) {
-    await Promise.all(detachedGradients.map(async (tensor) => {
-      if (!tensor.isDisposed) await tensor.dispose().catch(() => undefined);
-    }));
+    await Promise.all(
+      detachedGradients.map(async (tensor) => {
+        if (!tensor.isDisposed) await tensor.dispose().catch(() => undefined);
+      }),
+    );
     throw error;
   } finally {
     await graph.dispose();
-    await Promise.all(ownedParameterTensors.map(async (tensor) => {
-      if (!tensor.isDisposed) await tensor.dispose();
-    }));
+    await Promise.all(
+      ownedParameterTensors.map(async (tensor) => {
+        if (!tensor.isDisposed) await tensor.dispose();
+      }),
+    );
   }
 }

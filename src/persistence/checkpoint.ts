@@ -131,8 +131,10 @@ export function decodeCheckpoint(bytes: Uint8Array): DecodedCheckpoint {
     }
   }
 
-  const headerLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    .getUint32(MAGIC.length, true);
+  const headerLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(
+    MAGIC.length,
+    true,
+  );
   const payloadStart = PREFIX_BYTES + headerLength;
 
   if (headerLength === 0 || payloadStart > bytes.byteLength) {
@@ -142,7 +144,9 @@ export function decodeCheckpoint(bytes: Uint8Array): DecodedCheckpoint {
   let header: CheckpointHeader;
 
   try {
-    header = JSON.parse(new TextDecoder().decode(bytes.subarray(PREFIX_BYTES, payloadStart))) as CheckpointHeader;
+    header = JSON.parse(
+      new TextDecoder().decode(bytes.subarray(PREFIX_BYTES, payloadStart)),
+    ) as CheckpointHeader;
   } catch (error) {
     throw new Error('Checkpoint header is not valid JSON', { cause: error });
   }
@@ -151,15 +155,22 @@ export function decodeCheckpoint(bytes: Uint8Array): DecodedCheckpoint {
     throw new Error(`Unsupported checkpoint format version: ${header.formatVersion}`);
   }
 
-  if (!Number.isSafeInteger(header.payloadBytes) || header.payloadBytes < 0
-    || payloadStart + header.payloadBytes !== bytes.byteLength) {
+  if (
+    !Number.isSafeInteger(header.payloadBytes) ||
+    header.payloadBytes < 0 ||
+    payloadStart + header.payloadBytes !== bytes.byteLength
+  ) {
     throw new RangeError('Checkpoint payload size does not match the file length');
   }
 
   const payload = bytes.subarray(payloadStart);
   const readArray = (descriptor: ArrayDescriptor): Float32Array => {
-    if (!Number.isSafeInteger(descriptor.offset) || descriptor.offset < 0
-      || !Number.isSafeInteger(descriptor.length) || descriptor.length < 0) {
+    if (
+      !Number.isSafeInteger(descriptor.offset) ||
+      descriptor.offset < 0 ||
+      !Number.isSafeInteger(descriptor.length) ||
+      descriptor.length < 0
+    ) {
       throw new RangeError('Checkpoint contains an invalid array descriptor');
     }
 
@@ -177,7 +188,9 @@ export function decodeCheckpoint(bytes: Uint8Array): DecodedCheckpoint {
       values[index] = view.getFloat32(index * Float32Array.BYTES_PER_ELEMENT, true);
 
       if (!Number.isFinite(values[index])) {
-        throw new RangeError(`Checkpoint contains a non-finite value at payload offset ${byteOffset + index * 4}`);
+        throw new RangeError(
+          `Checkpoint contains a non-finite value at payload offset ${byteOffset + index * 4}`,
+        );
       }
     }
 
@@ -195,14 +208,22 @@ export function decodeCheckpoint(bytes: Uint8Array): DecodedCheckpoint {
     secondMoment: readArray(parameter.secondMoment),
   }));
 
-  if (!Number.isSafeInteger(header.trainer.step) || header.trainer.step < 0
-    || !Number.isInteger(header.trainer.evaluationRandomState) || header.trainer.evaluationRandomState < 0
-    || header.trainer.evaluationRandomState > 0xffff_ffff
-    || !Number.isSafeInteger(header.trainer.batchSize) || header.trainer.batchSize <= 0
-    || !Number.isSafeInteger(header.trainer.sequenceLength) || header.trainer.sequenceLength <= 0
-    || !Number.isInteger(header.trainer.randomState) || header.trainer.randomState < 0
-    || header.trainer.randomState > 0xffff_ffff
-    || !Number.isSafeInteger(header.optimizer.step) || header.optimizer.step < 0) {
+  if (
+    !Number.isSafeInteger(header.trainer.step) ||
+    header.trainer.step < 0 ||
+    !Number.isInteger(header.trainer.evaluationRandomState) ||
+    header.trainer.evaluationRandomState < 0 ||
+    header.trainer.evaluationRandomState > 0xffff_ffff ||
+    !Number.isSafeInteger(header.trainer.batchSize) ||
+    header.trainer.batchSize <= 0 ||
+    !Number.isSafeInteger(header.trainer.sequenceLength) ||
+    header.trainer.sequenceLength <= 0 ||
+    !Number.isInteger(header.trainer.randomState) ||
+    header.trainer.randomState < 0 ||
+    header.trainer.randomState > 0xffff_ffff ||
+    !Number.isSafeInteger(header.optimizer.step) ||
+    header.optimizer.step < 0
+  ) {
     throw new RangeError('Checkpoint training metadata is invalid');
   }
 
@@ -219,11 +240,7 @@ export function decodeCheckpoint(bytes: Uint8Array): DecodedCheckpoint {
   };
 }
 
-export function restoreCheckpoint(
-  checkpoint: DecodedCheckpoint,
-  model: Transformer,
-  trainer: Trainer,
-): void {
+export function restoreCheckpoint(checkpoint: DecodedCheckpoint, model: Transformer, trainer: Trainer): void {
   const expectedConfig = JSON.stringify(model.config);
 
   if (JSON.stringify(checkpoint.config) !== expectedConfig) {

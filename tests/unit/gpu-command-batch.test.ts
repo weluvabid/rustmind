@@ -5,7 +5,9 @@ import { WebGPUCommandBatch } from '../../src/backends/webgpu/command-batch.js';
 
 function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
   return { promise, resolve };
 }
 
@@ -21,7 +23,7 @@ function createBatch(queueCompletion: Promise<void>, onClose: () => void): WebGP
     device,
     pool,
     {},
-    async () => ({} as GPUComputePipeline),
+    async () => ({}) as GPUComputePipeline,
     async () => undefined,
     () => undefined,
     () => undefined,
@@ -33,11 +35,15 @@ function createBatch(queueCompletion: Promise<void>, onClose: () => void): WebGP
 test('command batch disposal waits for submitted GPU work before unregistering the batch', async () => {
   const completion = deferred<void>();
   let closeCount = 0;
-  const batch = createBatch(completion.promise, () => { closeCount += 1; });
+  const batch = createBatch(completion.promise, () => {
+    closeCount += 1;
+  });
 
   batch.commit();
   let disposed = false;
-  const dispose = batch.dispose().then(() => { disposed = true; });
+  const dispose = batch.dispose().then(() => {
+    disposed = true;
+  });
   await Promise.resolve();
 
   assert.equal(disposed, false);
@@ -52,10 +58,14 @@ test('command batch disposal waits for submitted GPU work before unregistering t
 test('aborting a command batch waits for queued uploads before unregistering it', async () => {
   const completion = deferred<void>();
   let closeCount = 0;
-  const batch = createBatch(completion.promise, () => { closeCount += 1; });
+  const batch = createBatch(completion.promise, () => {
+    closeCount += 1;
+  });
 
   let disposed = false;
-  const dispose = batch.dispose().then(() => { disposed = true; });
+  const dispose = batch.dispose().then(() => {
+    disposed = true;
+  });
   await Promise.resolve();
 
   assert.equal(disposed, false);

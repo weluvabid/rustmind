@@ -36,18 +36,20 @@ import {
 } from './shaders.js';
 
 type PipelineProvider = (name: string, shader: string) => Promise<GPUComputePipeline>;
-type ProfileEvent = { readonly kind: 'upload' | 'readback-copy' | 'map-wait'; readonly label: string; readonly durationMilliseconds: number; readonly bytes?: number };
+type ProfileEvent = {
+  readonly kind: 'upload' | 'readback-copy' | 'map-wait';
+  readonly label: string;
+  readonly durationMilliseconds: number;
+  readonly bytes?: number;
+};
 
-function dimensionsBuffer(
-  device: GPUDevice,
-  pool: GpuBufferPool,
-  values: ArrayBufferView,
-): GPUBuffer {
-  const bytes = values.buffer.slice(
-    values.byteOffset,
-    values.byteOffset + values.byteLength,
-  ) as ArrayBuffer;
-  const buffer = pool.acquire(values.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 'command-batch-uniform');
+function dimensionsBuffer(device: GPUDevice, pool: GpuBufferPool, values: ArrayBufferView): GPUBuffer {
+  const bytes = values.buffer.slice(values.byteOffset, values.byteOffset + values.byteLength) as ArrayBuffer;
+  const buffer = pool.acquire(
+    values.byteLength,
+    GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    'command-batch-uniform',
+  );
   try {
     device.queue.writeBuffer(buffer, 0, bytes);
     return buffer;
@@ -84,7 +86,11 @@ export class WebGPUCommandBatch {
     this.encoder = device.createCommandEncoder({ label: 'rustmind-command-batch' });
   }
 
-  async upload(data: Float32Array, shape: readonly number[], label = 'gpu-tensor-upload'): Promise<GpuTensor> {
+  async upload(
+    data: Float32Array,
+    shape: readonly number[],
+    label = 'gpu-tensor-upload',
+  ): Promise<GpuTensor> {
     this.assertOpen();
     this.assertBackendUsable();
     const size = this.validateShape(shape);
@@ -101,9 +107,13 @@ export class WebGPUCommandBatch {
       const bytes = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
       const started = this.emitProfile === undefined ? 0 : performance.now();
       this.device.queue.writeBuffer(buffer, 0, bytes);
-      if (this.emitProfile !== undefined) this.emitProfile({
-        kind: 'upload', label, durationMilliseconds: performance.now() - started, bytes: data.byteLength,
-      });
+      if (this.emitProfile !== undefined)
+        this.emitProfile({
+          kind: 'upload',
+          label,
+          durationMilliseconds: performance.now() - started,
+          bytes: data.byteLength,
+        });
       const tensor = new GpuTensor(buffer, shape, this.owner, this.releaseTensorBuffer);
       this.outputs.push(tensor);
       this.registerTensor(tensor);
@@ -127,13 +137,22 @@ export class WebGPUCommandBatch {
     this.assertBackendUsable();
     this.assertTensor(tokenEmbedding);
     this.assertTensor(positionEmbedding);
-    if (!Number.isSafeInteger(tokenId) || tokenId < 0 || tokenId >= vocabSize
-      || !Number.isSafeInteger(position) || position < 0 || position >= contextLength
-      || !Number.isSafeInteger(vocabSize) || vocabSize <= 0
-      || !Number.isSafeInteger(contextLength) || contextLength <= 0
-      || !Number.isSafeInteger(dModel) || dModel <= 0
-      || tokenEmbedding.size !== vocabSize * dModel
-      || positionEmbedding.size !== contextLength * dModel) {
+    if (
+      !Number.isSafeInteger(tokenId) ||
+      tokenId < 0 ||
+      tokenId >= vocabSize ||
+      !Number.isSafeInteger(position) ||
+      position < 0 ||
+      position >= contextLength ||
+      !Number.isSafeInteger(vocabSize) ||
+      vocabSize <= 0 ||
+      !Number.isSafeInteger(contextLength) ||
+      contextLength <= 0 ||
+      !Number.isSafeInteger(dModel) ||
+      dModel <= 0 ||
+      tokenEmbedding.size !== vocabSize * dModel ||
+      positionEmbedding.size !== contextLength * dModel
+    ) {
       throw new RangeError('Invalid GPU embedding dimensions or indices');
     }
     const pipeline = await this.getPipeline('embedding', EMBEDDING_SHADER);
@@ -178,21 +197,26 @@ export class WebGPUCommandBatch {
     this.assertTensor(tokenEmbedding);
     this.assertTensor(positionEmbedding);
     this.assertTensor(tokenIds);
-    if (!Number.isSafeInteger(sequenceLength) || sequenceLength <= 0 || sequenceLength > contextLength
-      || !Number.isSafeInteger(vocabSize) || vocabSize <= 0
-      || !Number.isSafeInteger(contextLength) || contextLength <= 0
-      || !Number.isSafeInteger(dModel) || dModel <= 0
-      || tokenIds.size !== sequenceLength
-      || tokenEmbedding.size !== vocabSize * dModel
-      || positionEmbedding.size !== contextLength * dModel) {
+    if (
+      !Number.isSafeInteger(sequenceLength) ||
+      sequenceLength <= 0 ||
+      sequenceLength > contextLength ||
+      !Number.isSafeInteger(vocabSize) ||
+      vocabSize <= 0 ||
+      !Number.isSafeInteger(contextLength) ||
+      contextLength <= 0 ||
+      !Number.isSafeInteger(dModel) ||
+      dModel <= 0 ||
+      tokenIds.size !== sequenceLength ||
+      tokenEmbedding.size !== vocabSize * dModel ||
+      positionEmbedding.size !== contextLength * dModel
+    ) {
       throw new RangeError('Invalid GPU sequence embedding dimensions');
     }
     const pipeline = await this.getPipeline('embeddingSequence', EMBEDDING_SEQUENCE_SHADER);
     this.assertOpen();
     const output = this.allocate([sequenceLength, dModel], 'gpu-sequence-embedding-output');
-    const dimensions = this.uniform(new Uint32Array([
-      sequenceLength, vocabSize, contextLength, dModel,
-    ]));
+    const dimensions = this.uniform(new Uint32Array([sequenceLength, vocabSize, contextLength, dModel]));
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -206,7 +230,7 @@ export class WebGPUCommandBatch {
     const pass = this.encoder.beginComputePass({ label: 'gpu-sequence-embedding' });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(sequenceLength * dModel / 256));
+    pass.dispatchWorkgroups(Math.ceil((sequenceLength * dModel) / 256));
     pass.end();
     return output;
   }
@@ -226,21 +250,29 @@ export class WebGPUCommandBatch {
     this.assertTensor(qkv);
     this.assertTensor(keyCache);
     this.assertTensor(valueCache);
-    if (!Number.isSafeInteger(sequenceLength) || sequenceLength <= 0 || sequenceLength > capacity
-      || !Number.isSafeInteger(dModel) || dModel <= 0
-      || !Number.isSafeInteger(heads) || heads <= 0
-      || !Number.isSafeInteger(headDimension) || headDimension <= 0
-      || heads * headDimension !== dModel
-      || qkv.size !== sequenceLength * dModel * 3
-      || keyCache.size !== dModel * capacity || valueCache.size !== dModel * capacity) {
+    if (
+      !Number.isSafeInteger(sequenceLength) ||
+      sequenceLength <= 0 ||
+      sequenceLength > capacity ||
+      !Number.isSafeInteger(dModel) ||
+      dModel <= 0 ||
+      !Number.isSafeInteger(heads) ||
+      heads <= 0 ||
+      !Number.isSafeInteger(headDimension) ||
+      headDimension <= 0 ||
+      heads * headDimension !== dModel ||
+      qkv.size !== sequenceLength * dModel * 3 ||
+      keyCache.size !== dModel * capacity ||
+      valueCache.size !== dModel * capacity
+    ) {
       throw new RangeError('Invalid GPU QKV prefill dimensions');
     }
     const pipeline = await this.getPipeline('kvPrefill', KV_PREFILL_SHADER);
     this.assertOpen();
     const query = this.allocate([heads, sequenceLength, headDimension], 'gpu-prefill-query-output');
-    const dimensions = this.uniform(new Uint32Array([
-      sequenceLength, dModel, heads, headDimension, capacity, 0, 0, 0,
-    ]));
+    const dimensions = this.uniform(
+      new Uint32Array([sequenceLength, dModel, heads, headDimension, capacity, 0, 0, 0]),
+    );
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -254,7 +286,7 @@ export class WebGPUCommandBatch {
     const pass = this.encoder.beginComputePass({ label: 'gpu-kv-prefill' });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(sequenceLength * dModel / 256));
+    pass.dispatchWorkgroups(Math.ceil((sequenceLength * dModel) / 256));
     pass.end();
     return query;
   }
@@ -263,15 +295,21 @@ export class WebGPUCommandBatch {
     this.assertOpen();
     this.assertBackendUsable();
     this.assertTensor(input);
-    if (!Number.isSafeInteger(heads) || heads <= 0
-      || !Number.isSafeInteger(sequenceLength) || sequenceLength <= 0
-      || input.size !== heads * sequenceLength * sequenceLength) {
+    if (
+      !Number.isSafeInteger(heads) ||
+      heads <= 0 ||
+      !Number.isSafeInteger(sequenceLength) ||
+      sequenceLength <= 0 ||
+      input.size !== heads * sequenceLength * sequenceLength
+    ) {
       throw new RangeError('Invalid causal softmax dimensions');
     }
     const pipeline = await this.getPipeline('causalSoftmax', CAUSAL_SOFTMAX_SHADER);
     this.assertOpen();
     const output = this.allocate(input.shape, 'gpu-causal-softmax-output');
-    const dimensions = this.uniform(new Uint32Array([heads * sequenceLength, sequenceLength, sequenceLength, 0]));
+    const dimensions = this.uniform(
+      new Uint32Array([heads * sequenceLength, sequenceLength, sequenceLength, 0]),
+    );
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -288,15 +326,25 @@ export class WebGPUCommandBatch {
     return output;
   }
 
-  async mergeHeads(input: GpuTensor, sequenceLength: number, heads: number, headDimension: number): Promise<GpuTensor> {
+  async mergeHeads(
+    input: GpuTensor,
+    sequenceLength: number,
+    heads: number,
+    headDimension: number,
+  ): Promise<GpuTensor> {
     this.assertOpen();
     this.assertBackendUsable();
     this.assertTensor(input);
     const dModel = heads * headDimension;
-    if (!Number.isSafeInteger(sequenceLength) || sequenceLength <= 0
-      || !Number.isSafeInteger(heads) || heads <= 0
-      || !Number.isSafeInteger(headDimension) || headDimension <= 0
-      || input.size !== sequenceLength * dModel) {
+    if (
+      !Number.isSafeInteger(sequenceLength) ||
+      sequenceLength <= 0 ||
+      !Number.isSafeInteger(heads) ||
+      heads <= 0 ||
+      !Number.isSafeInteger(headDimension) ||
+      headDimension <= 0 ||
+      input.size !== sequenceLength * dModel
+    ) {
       throw new RangeError('Invalid GPU attention head merge dimensions');
     }
     const pipeline = await this.getPipeline('mergeHeads', MERGE_HEADS_SHADER);
@@ -314,7 +362,7 @@ export class WebGPUCommandBatch {
     const pass = this.encoder.beginComputePass({ label: 'gpu-merge-attention-heads' });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(sequenceLength * dModel / 256));
+    pass.dispatchWorkgroups(Math.ceil((sequenceLength * dModel) / 256));
     pass.end();
     return output;
   }
@@ -323,8 +371,13 @@ export class WebGPUCommandBatch {
     this.assertOpen();
     this.assertBackendUsable();
     this.assertTensor(input);
-    if (!Number.isSafeInteger(rows) || rows <= 0 || !Number.isSafeInteger(width) || width <= 0
-      || input.size !== rows * width) {
+    if (
+      !Number.isSafeInteger(rows) ||
+      rows <= 0 ||
+      !Number.isSafeInteger(width) ||
+      width <= 0 ||
+      input.size !== rows * width
+    ) {
       throw new RangeError('Invalid GPU last-row selection dimensions');
     }
     const pipeline = await this.getPipeline('lastRow', LAST_ROW_SHADER);
@@ -360,9 +413,7 @@ export class WebGPUCommandBatch {
     const pipeline = await this.getPipeline('matmul', MATMUL_SHADER);
     this.assertOpen();
     const output = this.allocate([rows!, columns!], 'gpu-matmul-output');
-    const dims = this.uniform(new Uint32Array([
-      rows!, inner!, columns!, 1, columns!, inner! * columns!,
-    ]));
+    const dims = this.uniform(new Uint32Array([rows!, inner!, columns!, 1, columns!, inner! * columns!]));
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -395,22 +446,32 @@ export class WebGPUCommandBatch {
     this.assertBackendUsable();
     this.assertTensor(left);
     this.assertTensor(right);
-    for (const [name, value] of Object.entries({ batchCount, rows, inner, columns, rightRowStride, rightBatchStride })) {
-      if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`${name} must be a positive safe integer`);
+    for (const [name, value] of Object.entries({
+      batchCount,
+      rows,
+      inner,
+      columns,
+      rightRowStride,
+      rightBatchStride,
+    })) {
+      if (!Number.isSafeInteger(value) || value <= 0)
+        throw new RangeError(`${name} must be a positive safe integer`);
     }
-    if (left.size !== batchCount * rows * inner
-      || right.size < batchCount * rightBatchStride
-      || rightRowStride < columns
-      || rightBatchStride < inner * rightRowStride
-      || outputShape.reduce((size, dimension) => size * dimension, 1) !== batchCount * rows * columns) {
+    if (
+      left.size !== batchCount * rows * inner ||
+      right.size < batchCount * rightBatchStride ||
+      rightRowStride < columns ||
+      rightBatchStride < inner * rightRowStride ||
+      outputShape.reduce((size, dimension) => size * dimension, 1) !== batchCount * rows * columns
+    ) {
       throw new RangeError('Invalid dimensions for strided GPU matmul');
     }
     const pipeline = await this.getPipeline('matmul', MATMUL_SHADER);
     this.assertOpen();
     const output = this.allocate(outputShape, 'gpu-strided-matmul-output');
-    const dims = this.uniform(new Uint32Array([
-      rows, inner, columns, batchCount, rightRowStride, rightBatchStride,
-    ]));
+    const dims = this.uniform(
+      new Uint32Array([rows, inner, columns, batchCount, rightRowStride, rightBatchStride]),
+    );
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -460,8 +521,14 @@ export class WebGPUCommandBatch {
     this.assertBackendUsable();
     this.assertTensor(input);
     this.assertTensor(bias);
-    if (!Number.isSafeInteger(rows) || rows <= 0 || !Number.isSafeInteger(width) || width <= 0
-      || input.size !== rows * width || bias.size !== width) {
+    if (
+      !Number.isSafeInteger(rows) ||
+      rows <= 0 ||
+      !Number.isSafeInteger(width) ||
+      width <= 0 ||
+      input.size !== rows * width ||
+      bias.size !== width
+    ) {
       throw new RangeError('Invalid GPU bias-add dimensions');
     }
     const pipeline = await this.getPipeline('biasAdd', BIAS_ADD_SHADER);
@@ -529,12 +596,20 @@ export class WebGPUCommandBatch {
     this.assertTensor(qkv);
     this.assertTensor(keyCache);
     this.assertTensor(valueCache);
-    if (!Number.isSafeInteger(position) || position < 0 || position >= capacity
-      || !Number.isSafeInteger(dModel) || dModel <= 0
-      || !Number.isSafeInteger(heads) || heads <= 0
-      || !Number.isSafeInteger(headDimension) || headDimension <= 0
-      || heads * headDimension !== dModel
-      || keyCache.size !== dModel * capacity || valueCache.size !== dModel * capacity) {
+    if (
+      !Number.isSafeInteger(position) ||
+      position < 0 ||
+      position >= capacity ||
+      !Number.isSafeInteger(dModel) ||
+      dModel <= 0 ||
+      !Number.isSafeInteger(heads) ||
+      heads <= 0 ||
+      !Number.isSafeInteger(headDimension) ||
+      headDimension <= 0 ||
+      heads * headDimension !== dModel ||
+      keyCache.size !== dModel * capacity ||
+      valueCache.size !== dModel * capacity
+    ) {
       throw new RangeError('Invalid GPU KV append dimensions');
     }
     if (qkv.size !== dModel * 3) throw new RangeError('QKV tensor has an invalid size');
@@ -625,11 +700,17 @@ export class WebGPUCommandBatch {
     this.assertTensor(input);
     this.assertTensor(gamma);
     this.assertTensor(beta);
-    if (!Number.isSafeInteger(rows) || rows <= 0
-      || !Number.isSafeInteger(width) || width <= 0
-      || input.size !== rows * width
-      || gamma.size !== width || beta.size !== width
-      || !Number.isFinite(epsilon) || epsilon <= 0) {
+    if (
+      !Number.isSafeInteger(rows) ||
+      rows <= 0 ||
+      !Number.isSafeInteger(width) ||
+      width <= 0 ||
+      input.size !== rows * width ||
+      gamma.size !== width ||
+      beta.size !== width ||
+      !Number.isFinite(epsilon) ||
+      epsilon <= 0
+    ) {
       throw new RangeError('Invalid GPU LayerNorm dimensions or epsilon');
     }
     const pipeline = await this.getPipeline('layerNorm', LAYER_NORM_SHADER);
@@ -703,21 +784,30 @@ export class WebGPUCommandBatch {
     this.assertTensor(tokenEmbedding);
     this.assertTensor(positionEmbedding);
     this.assertTensor(tokenIds);
-    for (const [name, value] of Object.entries({ batchSize, sequenceLength, vocabSize, contextLength, dModel })) {
-      if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`${name} must be a positive safe integer`);
+    for (const [name, value] of Object.entries({
+      batchSize,
+      sequenceLength,
+      vocabSize,
+      contextLength,
+      dModel,
+    })) {
+      if (!Number.isSafeInteger(value) || value <= 0)
+        throw new RangeError(`${name} must be a positive safe integer`);
     }
-    if (sequenceLength > contextLength
-      || tokenIds.size !== batchSize * sequenceLength
-      || tokenEmbedding.size !== vocabSize * dModel
-      || positionEmbedding.size !== contextLength * dModel) {
+    if (
+      sequenceLength > contextLength ||
+      tokenIds.size !== batchSize * sequenceLength ||
+      tokenEmbedding.size !== vocabSize * dModel ||
+      positionEmbedding.size !== contextLength * dModel
+    ) {
       throw new RangeError('Invalid batched GPU embedding dimensions');
     }
     const pipeline = await this.getPipeline('embeddingSequenceBatch', EMBEDDING_SEQUENCE_BATCH_SHADER);
     this.assertOpen();
     const output = this.allocate([batchSize * sequenceLength, dModel], 'gpu-batched-embedding-output');
-    const dims = this.uniform(new Uint32Array([
-      batchSize, sequenceLength, vocabSize, contextLength, dModel, 0, 0, 0,
-    ]));
+    const dims = this.uniform(
+      new Uint32Array([batchSize, sequenceLength, vocabSize, contextLength, dModel, 0, 0, 0]),
+    );
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -749,22 +839,30 @@ export class WebGPUCommandBatch {
     this.assertBackendUsable();
     this.assertTensor(tokenIds);
     this.assertTensor(upstream);
-    if (tokenIds.size !== batchSize * sequenceLength
-      || upstream.size !== batchSize * sequenceLength * dModel
-      || !Number.isSafeInteger(batchSize) || batchSize <= 0
-      || !Number.isSafeInteger(sequenceLength) || sequenceLength <= 0 || sequenceLength > contextLength
-      || !Number.isSafeInteger(vocabSize) || vocabSize <= 0
-      || !Number.isSafeInteger(contextLength) || contextLength <= 0
-      || !Number.isSafeInteger(dModel) || dModel <= 0) {
+    if (
+      tokenIds.size !== batchSize * sequenceLength ||
+      upstream.size !== batchSize * sequenceLength * dModel ||
+      !Number.isSafeInteger(batchSize) ||
+      batchSize <= 0 ||
+      !Number.isSafeInteger(sequenceLength) ||
+      sequenceLength <= 0 ||
+      sequenceLength > contextLength ||
+      !Number.isSafeInteger(vocabSize) ||
+      vocabSize <= 0 ||
+      !Number.isSafeInteger(contextLength) ||
+      contextLength <= 0 ||
+      !Number.isSafeInteger(dModel) ||
+      dModel <= 0
+    ) {
       throw new RangeError('Invalid batched GPU embedding backward dimensions');
     }
     const pipeline = await this.getPipeline('embeddingBackward', EMBEDDING_BACKWARD_SHADER);
     this.assertOpen();
     const tokenGradient = this.allocate([vocabSize, dModel], 'gpu-token-embedding-gradient');
     const positionGradient = this.allocate([contextLength, dModel], 'gpu-position-embedding-gradient');
-    const dims = this.uniform(new Uint32Array([
-      batchSize, sequenceLength, vocabSize, contextLength, dModel, 0, 0, 0,
-    ]));
+    const dims = this.uniform(
+      new Uint32Array([batchSize, sequenceLength, vocabSize, contextLength, dModel, 0, 0, 0]),
+    );
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -794,13 +892,20 @@ export class WebGPUCommandBatch {
     this.assertOpen();
     this.assertBackendUsable();
     this.assertTensor(input);
-    if (!Number.isSafeInteger(batchSize) || batchSize <= 0
-      || !Number.isSafeInteger(sequenceLength) || sequenceLength <= 0
-      || !Number.isSafeInteger(dModel) || dModel <= 0
-      || !Number.isSafeInteger(heads) || heads <= 0
-      || !Number.isSafeInteger(headDimension) || headDimension <= 0
-      || heads * headDimension !== dModel
-      || input.size !== batchSize * sequenceLength * dModel * 3) {
+    if (
+      !Number.isSafeInteger(batchSize) ||
+      batchSize <= 0 ||
+      !Number.isSafeInteger(sequenceLength) ||
+      sequenceLength <= 0 ||
+      !Number.isSafeInteger(dModel) ||
+      dModel <= 0 ||
+      !Number.isSafeInteger(heads) ||
+      heads <= 0 ||
+      !Number.isSafeInteger(headDimension) ||
+      headDimension <= 0 ||
+      heads * headDimension !== dModel ||
+      input.size !== batchSize * sequenceLength * dModel * 3
+    ) {
       throw new RangeError('Invalid GPU QKV split dimensions');
     }
     const pipeline = await this.getPipeline('qkvSplit', QKV_SPLIT_SHADER);
@@ -810,9 +915,9 @@ export class WebGPUCommandBatch {
     const query = this.allocate([headCount * sequenceLength, headDimension], 'gpu-qkv-query');
     const key = this.allocate([headCount * headDimension, sequenceLength], 'gpu-qkv-key-transposed');
     const value = this.allocate([headCount * sequenceLength, headDimension], 'gpu-qkv-value');
-    const dims = this.uniform(new Uint32Array([
-      batchSize, sequenceLength, dModel, heads, headDimension, 0, 0, 0,
-    ]));
+    const dims = this.uniform(
+      new Uint32Array([batchSize, sequenceLength, dModel, heads, headDimension, 0, 0, 0]),
+    );
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -842,21 +947,28 @@ export class WebGPUCommandBatch {
     this.assertOpen();
     this.assertBackendUsable();
     this.assertTensor(input);
-    if (!Number.isSafeInteger(batchSize) || batchSize <= 0
-      || !Number.isSafeInteger(sequenceLength) || sequenceLength <= 0
-      || !Number.isSafeInteger(dModel) || dModel <= 0
-      || !Number.isSafeInteger(heads) || heads <= 0
-      || !Number.isSafeInteger(headDimension) || headDimension <= 0
-      || heads * headDimension !== dModel
-      || input.size !== batchSize * heads * sequenceLength * headDimension) {
+    if (
+      !Number.isSafeInteger(batchSize) ||
+      batchSize <= 0 ||
+      !Number.isSafeInteger(sequenceLength) ||
+      sequenceLength <= 0 ||
+      !Number.isSafeInteger(dModel) ||
+      dModel <= 0 ||
+      !Number.isSafeInteger(heads) ||
+      heads <= 0 ||
+      !Number.isSafeInteger(headDimension) ||
+      headDimension <= 0 ||
+      heads * headDimension !== dModel ||
+      input.size !== batchSize * heads * sequenceLength * headDimension
+    ) {
       throw new RangeError('Invalid GPU attention head merge dimensions');
     }
     const pipeline = await this.getPipeline('attentionMergeHeads', ATTENTION_MERGE_HEADS_SHADER);
     this.assertOpen();
     const output = this.allocate([batchSize * sequenceLength, dModel], 'gpu-attention-merged-output');
-    const dims = this.uniform(new Uint32Array([
-      batchSize, sequenceLength, dModel, heads, headDimension, 0, 0, 0,
-    ]));
+    const dims = this.uniform(
+      new Uint32Array([batchSize, sequenceLength, dModel, heads, headDimension, 0, 0, 0]),
+    );
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -884,13 +996,20 @@ export class WebGPUCommandBatch {
     this.assertOpen();
     this.assertBackendUsable();
     this.assertTensor(upstream);
-    if (!Number.isSafeInteger(batchSize) || batchSize <= 0
-      || !Number.isSafeInteger(sequenceLength) || sequenceLength <= 0
-      || !Number.isSafeInteger(dModel) || dModel <= 0
-      || !Number.isSafeInteger(heads) || heads <= 0
-      || !Number.isSafeInteger(headDimension) || headDimension <= 0
-      || heads * headDimension !== dModel
-      || upstream.size !== batchSize * sequenceLength * dModel) {
+    if (
+      !Number.isSafeInteger(batchSize) ||
+      batchSize <= 0 ||
+      !Number.isSafeInteger(sequenceLength) ||
+      sequenceLength <= 0 ||
+      !Number.isSafeInteger(dModel) ||
+      dModel <= 0 ||
+      !Number.isSafeInteger(heads) ||
+      heads <= 0 ||
+      !Number.isSafeInteger(headDimension) ||
+      headDimension <= 0 ||
+      heads * headDimension !== dModel ||
+      upstream.size !== batchSize * sequenceLength * dModel
+    ) {
       throw new RangeError('Invalid GPU attention gradient split dimensions');
     }
     const pipeline = await this.getPipeline('attentionSplitGradient', ATTENTION_SPLIT_GRADIENT_SHADER);
@@ -899,9 +1018,9 @@ export class WebGPUCommandBatch {
       [batchSize * heads * sequenceLength, headDimension],
       'gpu-attention-head-gradient',
     );
-    const dims = this.uniform(new Uint32Array([
-      batchSize, sequenceLength, dModel, heads, headDimension, 0, 0, 0,
-    ]));
+    const dims = this.uniform(
+      new Uint32Array([batchSize, sequenceLength, dModel, heads, headDimension, 0, 0, 0]),
+    );
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -935,26 +1054,30 @@ export class WebGPUCommandBatch {
     this.assertTensor(valueGradient);
     const headCount = batchSize * heads;
     const headSize = headCount * sequenceLength * headDimension;
-    if (!Number.isSafeInteger(batchSize) || batchSize <= 0
-      || !Number.isSafeInteger(sequenceLength) || sequenceLength <= 0
-      || !Number.isSafeInteger(dModel) || dModel <= 0
-      || !Number.isSafeInteger(heads) || heads <= 0
-      || !Number.isSafeInteger(headDimension) || headDimension <= 0
-      || heads * headDimension !== dModel
-      || queryGradient.size !== headSize
-      || keyGradient.size !== headSize
-      || valueGradient.size !== headSize) {
+    if (
+      !Number.isSafeInteger(batchSize) ||
+      batchSize <= 0 ||
+      !Number.isSafeInteger(sequenceLength) ||
+      sequenceLength <= 0 ||
+      !Number.isSafeInteger(dModel) ||
+      dModel <= 0 ||
+      !Number.isSafeInteger(heads) ||
+      heads <= 0 ||
+      !Number.isSafeInteger(headDimension) ||
+      headDimension <= 0 ||
+      heads * headDimension !== dModel ||
+      queryGradient.size !== headSize ||
+      keyGradient.size !== headSize ||
+      valueGradient.size !== headSize
+    ) {
       throw new RangeError('Invalid GPU QKV gradient merge dimensions');
     }
     const pipeline = await this.getPipeline('qkvGradientMerge', QKV_GRADIENT_MERGE_SHADER);
     this.assertOpen();
-    const output = this.allocate(
-      [batchSize * sequenceLength, 3 * dModel],
-      'gpu-qkv-gradient-merged',
+    const output = this.allocate([batchSize * sequenceLength, 3 * dModel], 'gpu-qkv-gradient-merged');
+    const dims = this.uniform(
+      new Uint32Array([batchSize, sequenceLength, dModel, heads, headDimension, 0, 0, 0]),
     );
-    const dims = this.uniform(new Uint32Array([
-      batchSize, sequenceLength, dModel, heads, headDimension, 0, 0, 0,
-    ]));
     const bindGroup = this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -987,13 +1110,19 @@ export class WebGPUCommandBatch {
     this.assertTensor(left);
     this.assertTensor(right);
     this.assertTensor(upstream);
-    if (!Number.isSafeInteger(batchCount) || batchCount <= 0
-      || !Number.isSafeInteger(rows) || rows <= 0
-      || !Number.isSafeInteger(inner) || inner <= 0
-      || !Number.isSafeInteger(columns) || columns <= 0
-      || left.size !== batchCount * rows * inner
-      || right.size !== batchCount * inner * columns
-      || upstream.size !== batchCount * rows * columns) {
+    if (
+      !Number.isSafeInteger(batchCount) ||
+      batchCount <= 0 ||
+      !Number.isSafeInteger(rows) ||
+      rows <= 0 ||
+      !Number.isSafeInteger(inner) ||
+      inner <= 0 ||
+      !Number.isSafeInteger(columns) ||
+      columns <= 0 ||
+      left.size !== batchCount * rows * inner ||
+      right.size !== batchCount * inner * columns ||
+      upstream.size !== batchCount * rows * columns
+    ) {
       throw new RangeError('Invalid batched GPU matmul backward dimensions');
     }
     const pipeline = await this.getPipeline('batchedMatmulBackward', BATCHED_MATMUL_BACKWARD_SHADER);
@@ -1024,8 +1153,13 @@ export class WebGPUCommandBatch {
     this.assertOpen();
     this.assertBackendUsable();
     this.assertTensor(upstream);
-    if (!Number.isSafeInteger(rows) || rows <= 0 || !Number.isSafeInteger(width) || width <= 0
-      || upstream.size !== rows * width) {
+    if (
+      !Number.isSafeInteger(rows) ||
+      rows <= 0 ||
+      !Number.isSafeInteger(width) ||
+      width <= 0 ||
+      upstream.size !== rows * width
+    ) {
       throw new RangeError('Invalid GPU bias-add backward dimensions');
     }
     const pipeline = await this.getPipeline('biasAddBackward', BIAS_ADD_BACKWARD_SHADER);
@@ -1201,7 +1335,10 @@ export class WebGPUCommandBatch {
     this.assertBackendUsable();
     this.assertTensor(input);
     this.assertTensor(upstream);
-    if (input.size !== upstream.size || input.shape.some((dimension, index) => dimension !== upstream.shape[index])) {
+    if (
+      input.size !== upstream.size ||
+      input.shape.some((dimension, index) => dimension !== upstream.shape[index])
+    ) {
       throw new RangeError('GPU GELU backward requires equal input and gradient shapes');
     }
     const pipeline = await this.getPipeline('geluBackward', GELU_BACKWARD_SHADER);
@@ -1230,9 +1367,11 @@ export class WebGPUCommandBatch {
     this.assertBackendUsable();
     this.assertTensor(outputValue);
     this.assertTensor(upstream);
-    if (outputValue.shape.length !== 2
-      || outputValue.size !== upstream.size
-      || outputValue.shape.some((dimension, index) => dimension !== upstream.shape[index])) {
+    if (
+      outputValue.shape.length !== 2 ||
+      outputValue.size !== upstream.size ||
+      outputValue.shape.some((dimension, index) => dimension !== upstream.shape[index])
+    ) {
       throw new RangeError('GPU softmax backward requires matching rank-2 tensors');
     }
     const [rows, width] = outputValue.shape;
@@ -1270,13 +1409,24 @@ export class WebGPUCommandBatch {
     this.assertTensor(input);
     this.assertTensor(gamma);
     this.assertTensor(upstream);
-    if (!Number.isSafeInteger(rows) || rows <= 0 || !Number.isSafeInteger(width) || width <= 0
-      || input.size !== rows * width || upstream.size !== input.size || gamma.size !== width
-      || !Number.isFinite(epsilon) || epsilon <= 0) {
+    if (
+      !Number.isSafeInteger(rows) ||
+      rows <= 0 ||
+      !Number.isSafeInteger(width) ||
+      width <= 0 ||
+      input.size !== rows * width ||
+      upstream.size !== input.size ||
+      gamma.size !== width ||
+      !Number.isFinite(epsilon) ||
+      epsilon <= 0
+    ) {
       throw new RangeError('Invalid GPU LayerNorm backward dimensions or epsilon');
     }
     const inputPipeline = await this.getPipeline('layerNormBackwardInput', LAYER_NORM_BACKWARD_INPUT_SHADER);
-    const parametersPipeline = await this.getPipeline('layerNormBackwardParameters', LAYER_NORM_BACKWARD_PARAMETERS_SHADER);
+    const parametersPipeline = await this.getPipeline(
+      'layerNormBackwardParameters',
+      LAYER_NORM_BACKWARD_PARAMETERS_SHADER,
+    );
     this.assertOpen();
     const inputGradient = this.allocate(input.shape, 'gpu-layer-norm-input-gradient');
     const gammaGradient = this.allocate([width], 'gpu-layer-norm-gamma-gradient');
@@ -1336,12 +1486,16 @@ export class WebGPUCommandBatch {
     }
     const uniforms = this.uniforms.splice(0);
     const finish = this.beginCompletion();
-    void this.device.queue.onSubmittedWorkDone().catch(() => undefined).then(() => {
-      for (const buffer of uniforms) this.pool.release(buffer);
-    }).finally(() => {
-      this.onClose(this);
-      finish();
-    });
+    void this.device.queue
+      .onSubmittedWorkDone()
+      .catch(() => undefined)
+      .then(() => {
+        for (const buffer of uniforms) this.pool.release(buffer);
+      })
+      .finally(() => {
+        this.onClose(this);
+        finish();
+      });
   }
 
   async commitAndRead(tensor: GpuTensor, label = 'gpu-command-batch-readback'): Promise<Float32Array> {
@@ -1370,17 +1524,26 @@ export class WebGPUCommandBatch {
       // Keep the batch registered until readback and every temporary resource
       // have been cleaned up. Backend disposal waits on this completion.
       finishCompletion = this.beginCompletion();
-      if (this.emitProfile !== undefined) this.emitProfile({
-        kind: 'readback-copy', label: 'resident-logits', durationMilliseconds: performance.now() - copyStarted, bytes: byteLength,
-      });
+      if (this.emitProfile !== undefined)
+        this.emitProfile({
+          kind: 'readback-copy',
+          label: 'resident-logits',
+          durationMilliseconds: performance.now() - copyStarted,
+          bytes: byteLength,
+        });
       const mapStarted = this.emitProfile === undefined ? 0 : performance.now();
       await staging.mapAsync(GPUMapMode.READ);
-      if (this.emitProfile !== undefined) this.emitProfile({
-        kind: 'map-wait', label: 'resident-logits-mapAsync', durationMilliseconds: performance.now() - mapStarted, bytes: byteLength,
-      });
+      if (this.emitProfile !== undefined)
+        this.emitProfile({
+          kind: 'map-wait',
+          label: 'resident-logits-mapAsync',
+          durationMilliseconds: performance.now() - mapStarted,
+          bytes: byteLength,
+        });
       const values = new Float32Array(staging.getMappedRange().slice(0));
       for (let index = 0; index < values.length; index += 1) {
-        if (!Number.isFinite(values[index])) throw new RangeError(`GPU readback contains a non-finite value at index ${index}`);
+        if (!Number.isFinite(values[index]))
+          throw new RangeError(`GPU readback contains a non-finite value at index ${index}`);
       }
       return values;
     } catch (error) {
@@ -1392,9 +1555,11 @@ export class WebGPUCommandBatch {
       if (submitted) {
         await this.device.queue.onSubmittedWorkDone().catch(() => undefined);
         const outputs = this.outputs.splice(0);
-        await Promise.all(outputs.map(async (output) => {
-          if (!output.isDisposed) await output.dispose().catch(() => undefined);
-        }));
+        await Promise.all(
+          outputs.map(async (output) => {
+            if (!output.isDisposed) await output.dispose().catch(() => undefined);
+          }),
+        );
         for (const uniform of this.uniforms.splice(0)) this.pool.release(uniform);
         this.onClose(this);
         finishCompletion?.();
@@ -1465,7 +1630,9 @@ export class WebGPUCommandBatch {
 
   private beginCompletion(): () => void {
     let resolve!: () => void;
-    const completion = new Promise<void>((done) => { resolve = done; });
+    const completion = new Promise<void>((done) => {
+      resolve = done;
+    });
     this.completion = completion;
     return () => {
       resolve();
@@ -1482,14 +1649,20 @@ export class WebGPUCommandBatch {
     const finish = this.beginCompletion();
     // queue.writeBuffer() uploads are ordered independently of the command
     // encoder. Retire destinations only after the queue has consumed them.
-    void this.device.queue.onSubmittedWorkDone().catch(() => undefined).then(async () => {
-      await Promise.all(outputs.map(async (tensor) => {
-        if (!tensor.isDisposed) await tensor.dispose().catch(() => undefined);
-      }));
-      for (const uniform of uniforms) this.pool.release(uniform);
-    }).finally(() => {
-      this.onClose(this);
-      finish();
-    });
+    void this.device.queue
+      .onSubmittedWorkDone()
+      .catch(() => undefined)
+      .then(async () => {
+        await Promise.all(
+          outputs.map(async (tensor) => {
+            if (!tensor.isDisposed) await tensor.dispose().catch(() => undefined);
+          }),
+        );
+        for (const uniform of uniforms) this.pool.release(uniform);
+      })
+      .finally(() => {
+        this.onClose(this);
+        finish();
+      });
   }
 }

@@ -22,8 +22,8 @@ class CpuAsyncBackend implements AsyncMathBackend, AdamWBackend {
     inner: number,
     columns: number,
   ) {
-    return new Tensor(left, [batchCount, rows, inner])
-      .matmul(new Tensor(right, [batchCount, inner, columns])).data;
+    return new Tensor(left, [batchCount, rows, inner]).matmul(new Tensor(right, [batchCount, inner, columns]))
+      .data;
   }
 
   async softmax(input: Float32Array, rows: number, width: number) {
@@ -42,8 +42,11 @@ class CpuAsyncBackend implements AsyncMathBackend, AdamWBackend {
     width: number,
     epsilon = 1e-5,
   ) {
-    return new Tensor(input, [rows, width])
-      .layerNorm(new Tensor(gamma, [width]), new Tensor(beta, [width]), epsilon).data;
+    return new Tensor(input, [rows, width]).layerNorm(
+      new Tensor(gamma, [width]),
+      new Tensor(beta, [width]),
+      epsilon,
+    ).data;
   }
 
   async adamw(
@@ -51,7 +54,14 @@ class CpuAsyncBackend implements AsyncMathBackend, AdamWBackend {
     gradients: Float32Array,
     firstMoment: Float32Array,
     secondMoment: Float32Array,
-    options: { step: number; learningRate: number; beta1?: number; beta2?: number; epsilon?: number; weightDecay?: number },
+    options: {
+      step: number;
+      learningRate: number;
+      beta1?: number;
+      beta2?: number;
+      epsilon?: number;
+      weightDecay?: number;
+    },
   ) {
     const beta1 = options.beta1 ?? 0.9;
     const beta2 = options.beta2 ?? 0.999;
@@ -66,11 +76,11 @@ class CpuAsyncBackend implements AsyncMathBackend, AdamWBackend {
     for (let index = 0; index < parameters.length; index += 1) {
       const first = beta1 * firstMoment[index]! + (1 - beta1) * gradients[index]!;
       const second = beta2 * secondMoment[index]! + (1 - beta2) * gradients[index]! ** 2;
-      const update = (first / firstCorrection) / (Math.sqrt(second / secondCorrection) + epsilon);
+      const update = first / firstCorrection / (Math.sqrt(second / secondCorrection) + epsilon);
       nextFirst[index] = first;
       nextSecond[index] = second;
-      nextParameters[index] = parameters[index]! * (1 - options.learningRate * weightDecay)
-        - options.learningRate * update;
+      nextParameters[index] =
+        parameters[index]! * (1 - options.learningRate * weightDecay) - options.learningRate * update;
     }
 
     return { parameters: nextParameters, firstMoment: nextFirst, secondMoment: nextSecond };
@@ -144,11 +154,15 @@ test('Transformer and Trainer can run the asynchronous backend path end to end',
   const tokens = Int32Array.of(256, 97, 98, 99);
   const cpuLogits = model.forward(tokens, { batchSize: 1, sequenceLength: 4 });
   const asyncLogits = await model.forwardAsync(tokens, { batchSize: 1, sequenceLength: 4 }, backend);
-  const inferenceLogits = await model.forwardAsync(tokens, {
-    batchSize: 1,
-    sequenceLength: 4,
-    trackGradients: false,
-  }, backend);
+  const inferenceLogits = await model.forwardAsync(
+    tokens,
+    {
+      batchSize: 1,
+      sequenceLength: 4,
+      trackGradients: false,
+    },
+    backend,
+  );
   assert.equal(inferenceLogits.requiresGrad, false);
 
   for (let index = 0; index < cpuLogits.size; index += 1) {
@@ -183,10 +197,14 @@ test('Transformer and Trainer can run the asynchronous backend path end to end',
   assert.equal(run.lastStep?.step, 10);
 
   const generator = new Generator(model);
-  const generated = await generator.generateWebGPU('A Future', {
-    maxNewTokens: 3,
-    temperature: 0,
-  }, backend);
+  const generated = await generator.generateWebGPU(
+    'A Future',
+    {
+      maxNewTokens: 3,
+      temperature: 0,
+    },
+    backend,
+  );
   assert.equal(generated.generatedTokens, 3);
   assert.ok(generated.text.startsWith('A Future'));
 
@@ -210,15 +228,18 @@ test('Transformer and Trainer can run the asynchronous backend path end to end',
 });
 
 test('single-token cached generation does not allocate an unused resident GPU decoder', async () => {
-  const model = new Transformer({
-    vocabSize: 260,
-    dModel: 8,
-    numLayers: 1,
-    numHeads: 2,
-    contextLength: 16,
-    ffnDim: 16,
-    layerNormEpsilon: 1e-5,
-  }, 109);
+  const model = new Transformer(
+    {
+      vocabSize: 260,
+      dModel: 8,
+      numLayers: 1,
+      numHeads: 2,
+      contextLength: 16,
+      ffnDim: 16,
+      layerNormEpsilon: 1e-5,
+    },
+    109,
+  );
   const generator = new Generator(model);
   let residentAllocations = 0;
   const backend = Object.assign(new CpuAsyncBackend(), {
@@ -232,12 +253,16 @@ test('single-token cached generation does not allocate an unused resident GPU de
     },
   });
 
-  const result = await generator.generateWebGPUCached('Future', {
-    maxNewTokens: 1,
-    temperature: 0,
-    stopAtEos: false,
-    seed: 11,
-  }, backend);
+  const result = await generator.generateWebGPUCached(
+    'Future',
+    {
+      maxNewTokens: 1,
+      temperature: 0,
+      stopAtEos: false,
+      seed: 11,
+    },
+    backend,
+  );
 
   assert.equal(result.generatedTokens, 1);
   assert.equal(residentAllocations, 0);

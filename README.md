@@ -35,19 +35,19 @@ Persistence
 
 The default model is a pre-LayerNorm decoder-only Transformer.
 
-| Configuration | Value |
-|---|---:|
-| Vocabulary | 260 byte-level tokens |
-| Embedding dimension | 128 |
-| Transformer blocks | 4 |
-| Attention heads | 4 |
-| Head dimension | 32 |
-| Feed-forward dimension | 512 |
-| Context length | 256 |
-| Activation | GELU |
-| Normalization | Pre-LayerNorm |
-| Output projection | Tied token embeddings |
-| Parameters | 859,392 |
+| Configuration          |                 Value |
+| ---------------------- | --------------------: |
+| Vocabulary             | 260 byte-level tokens |
+| Embedding dimension    |                   128 |
+| Transformer blocks     |                     4 |
+| Attention heads        |                     4 |
+| Head dimension         |                    32 |
+| Feed-forward dimension |                   512 |
+| Context length         |                   256 |
+| Activation             |                  GELU |
+| Normalization          |         Pre-LayerNorm |
+| Output projection      | Tied token embeddings |
+| Parameters             |               859,392 |
 
 The model starts from seeded random parameters and learns through next-token prediction.
 
@@ -112,11 +112,11 @@ The demo supports:
 
 Benchmarks were collected on a Mac Studio M4 Max using Chrome 160 and an Apple Metal 3 WebGPU adapter. The profile suite used three warm-up samples and 20 measured samples per workload.
 
-| Workload | CPU | WebGPU |
-|---|---:|---:|
-| Training step, small model, batch 8 × sequence 64 | 256.2 ms | 161.7 ms |
+| Workload                                           |      CPU |   WebGPU |
+| -------------------------------------------------- | -------: | -------: |
+| Training step, small model, batch 8 × sequence 64  | 256.2 ms | 161.7 ms |
 | Training step, medium model, batch 1 × sequence 64 | 157.6 ms | 101.1 ms |
-| Training step, large model, batch 1 × sequence 64 | 731.9 ms | 242.7 ms |
+| Training step, large model, batch 1 × sequence 64  | 731.9 ms | 242.7 ms |
 
 GPU-resident KV-cached inference generated 16 tokens from a 256-token prompt in 26.3 ms, compared with 2,151.1 ms for full-context reference generation. All seven inference profiles produced exact reference/cached token matches.
 

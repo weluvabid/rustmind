@@ -40,12 +40,17 @@ test('layer normalization backward agrees with finite differences', () => {
   const input = new Tensor(inputValues, [1, 3], { requiresGrad: true });
   const gamma = new Tensor(weights, [3], { requiresGrad: true });
   const beta = new Tensor(biases, [3], { requiresGrad: true });
-  input.layerNorm(gamma, beta).mul(new Tensor([0.5, -0.3, 0.8], [1, 3])).sum().backward();
-
-  const evaluate = (candidate: number[]): number => new Tensor(candidate, [1, 3])
-    .layerNorm(new Tensor(weights, [3]), new Tensor(biases, [3]))
+  input
+    .layerNorm(gamma, beta)
     .mul(new Tensor([0.5, -0.3, 0.8], [1, 3]))
-    .sum().data[0]!;
+    .sum()
+    .backward();
+
+  const evaluate = (candidate: number[]): number =>
+    new Tensor(candidate, [1, 3])
+      .layerNorm(new Tensor(weights, [3]), new Tensor(biases, [3]))
+      .mul(new Tensor([0.5, -0.3, 0.8], [1, 3]))
+      .sum().data[0]!;
 
   for (let index = 0; index < inputValues.length; index += 1) {
     const numerical = finiteDifference(inputValues, index, evaluate);
@@ -56,12 +61,17 @@ test('layer normalization backward agrees with finite differences', () => {
 test('GELU backward agrees with finite differences', () => {
   const values = [-1.2, -0.1, 0.4, 1.3];
   const input = new Tensor(values, [4], { requiresGrad: true });
-  input.gelu().mul(new Tensor([0.3, -0.2, 0.5, 0.8], [4])).sum().backward();
-
-  const evaluate = (candidate: number[]): number => new Tensor(candidate, [4])
+  input
     .gelu()
     .mul(new Tensor([0.3, -0.2, 0.5, 0.8], [4]))
-    .sum().data[0]!;
+    .sum()
+    .backward();
+
+  const evaluate = (candidate: number[]): number =>
+    new Tensor(candidate, [4])
+      .gelu()
+      .mul(new Tensor([0.3, -0.2, 0.5, 0.8], [4]))
+      .sum().data[0]!;
 
   for (let index = 0; index < values.length; index += 1) {
     const numerical = finiteDifference(values, index, evaluate);

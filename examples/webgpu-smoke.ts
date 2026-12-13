@@ -62,8 +62,8 @@ function assertClose(
 
     if (!Number.isFinite(actualValue) || difference > allowed) {
       throw new Error(
-        `${label}: mismatch at ${index}; GPU=${actualValue}, CPU=${expectedValue}, `
-        + `absoluteError=${difference}, allowed=${allowed}`,
+        `${label}: mismatch at ${index}; GPU=${actualValue}, CPU=${expectedValue}, ` +
+          `absoluteError=${difference}, allowed=${allowed}`,
       );
     }
   }
@@ -79,9 +79,11 @@ function timed<T>(timings: Record<string, number>, name: string, operation: () =
 }
 
 function adapterDescription(adapter: GPUAdapter): WebGPUSmokeReport['adapter'] {
-  const info = (adapter as GPUAdapter & {
-    readonly info?: { vendor?: string; architecture?: string; device?: string; description?: string };
-  }).info;
+  const info = (
+    adapter as GPUAdapter & {
+      readonly info?: { vendor?: string; architecture?: string; device?: string; description?: string };
+    }
+  ).info;
   return {
     vendor: info?.vendor || 'not exposed',
     architecture: info?.architecture || 'not exposed',
@@ -102,14 +104,16 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
 
   try {
     const adapter = adapterDescription(backend.adapter);
-    const runtimeLimits = (backend.device as GPUDevice & {
-      readonly limits?: {
-        maxBufferSize?: number;
-        maxStorageBufferBindingSize?: number;
-        maxComputeWorkgroupsPerDimension?: number;
-        maxComputeInvocationsPerWorkgroup?: number;
-      };
-    }).limits;
+    const runtimeLimits = (
+      backend.device as GPUDevice & {
+        readonly limits?: {
+          maxBufferSize?: number;
+          maxStorageBufferBindingSize?: number;
+          maxComputeWorkgroupsPerDimension?: number;
+          maxComputeInvocationsPerWorkgroup?: number;
+        };
+      }
+    ).limits;
     const limits = {
       maxBufferSize: runtimeLimits?.maxBufferSize ?? null,
       maxStorageBufferBindingSize: runtimeLimits?.maxStorageBufferBindingSize ?? null,
@@ -119,40 +123,51 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
 
     // Trigger first-use pipeline creation for every kernel concurrently. Validation
     // error scopes are device-global, so the backend must serialize their lifetimes.
-    const firstUse = await timed(timings, 'concurrentFirstUse', async () => Promise.all([
-      backend.matmul(Float32Array.of(1, 2, 3, 4), Float32Array.of(5, 6, 7, 8), 2, 2, 2),
-      backend.softmax(Float32Array.of(1, 2, 3, 4, 5, 6), 2, 3),
-      backend.gelu(Float32Array.of(-1, 0, 1, 2)),
-      backend.layerNorm(
-        Float32Array.of(1, 2, 3, 4, 5, 6),
-        Float32Array.of(1, 1, 1),
-        Float32Array.of(0, 0, 0),
-        2,
-        3,
-      ),
-      backend.adamw(
-        Float32Array.of(1, -1),
-        Float32Array.of(0.2, -0.3),
-        new Float32Array(2),
-        new Float32Array(2),
-        { step: 1, learningRate: 0.001 },
-      ),
-      backend.adamwApply(
-        Float32Array.of(1, -1),
-        Float32Array.of(0.02, -0.03),
-        Float32Array.of(0.00004, 0.00009),
-        { step: 1, learningRate: 0.001 },
-      ),
-    ]));
-    assertClose(firstUse[0], new Tensor([1, 2, 3, 4], [2, 2])
-      .matmul(new Tensor([5, 6, 7, 8], [2, 2])).data, 2e-4, 'first-use matmul');
+    const firstUse = await timed(timings, 'concurrentFirstUse', async () =>
+      Promise.all([
+        backend.matmul(Float32Array.of(1, 2, 3, 4), Float32Array.of(5, 6, 7, 8), 2, 2, 2),
+        backend.softmax(Float32Array.of(1, 2, 3, 4, 5, 6), 2, 3),
+        backend.gelu(Float32Array.of(-1, 0, 1, 2)),
+        backend.layerNorm(
+          Float32Array.of(1, 2, 3, 4, 5, 6),
+          Float32Array.of(1, 1, 1),
+          Float32Array.of(0, 0, 0),
+          2,
+          3,
+        ),
+        backend.adamw(
+          Float32Array.of(1, -1),
+          Float32Array.of(0.2, -0.3),
+          new Float32Array(2),
+          new Float32Array(2),
+          { step: 1, learningRate: 0.001 },
+        ),
+        backend.adamwApply(
+          Float32Array.of(1, -1),
+          Float32Array.of(0.02, -0.03),
+          Float32Array.of(0.00004, 0.00009),
+          { step: 1, learningRate: 0.001 },
+        ),
+      ]),
+    );
+    assertClose(
+      firstUse[0],
+      new Tensor([1, 2, 3, 4], [2, 2]).matmul(new Tensor([5, 6, 7, 8], [2, 2])).data,
+      2e-4,
+      'first-use matmul',
+    );
     assertClose(firstUse[1], softmax(new Tensor([1, 2, 3, 4, 5, 6], [2, 3])).data, 2e-4, 'first-use softmax');
     assertClose(firstUse[2], gelu(new Tensor([-1, 0, 1, 2], [4])).data, 2e-4, 'first-use GELU');
-    assertClose(firstUse[3], layerNorm(
-      new Tensor([1, 2, 3, 4, 5, 6], [2, 3]),
-      new Tensor([1, 1, 1], [3]),
-      new Tensor([0, 0, 0], [3]),
-    ).data, 2e-4, 'first-use LayerNorm');
+    assertClose(
+      firstUse[3],
+      layerNorm(
+        new Tensor([1, 2, 3, 4, 5, 6], [2, 3]),
+        new Tensor([1, 1, 1], [3]),
+        new Tensor([0, 0, 0], [3]),
+      ).data,
+      2e-4,
+      'first-use LayerNorm',
+    );
     const firstUseReferenceParameter = new Tensor([1, -1], [2], { requiresGrad: true });
     firstUseReferenceParameter.grad = Float32Array.of(0.2, -0.3);
     const firstUseReferenceOptimizer = new AdamW({ learningRate: 0.001 });
@@ -168,7 +183,9 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     const left = Float32Array.from({ length: rows * inner }, (_, index) => Math.sin(index * 0.13));
     const right = Float32Array.from({ length: inner * columns }, (_, index) => Math.cos(index * 0.07));
     const expected = new Tensor(left, [rows, inner]).matmul(new Tensor(right, [inner, columns]));
-    const product = await timed(timings, 'matmulOddDimensions', () => backend.matmul(left, right, rows, inner, columns));
+    const product = await timed(timings, 'matmulOddDimensions', () =>
+      backend.matmul(left, right, rows, inner, columns),
+    );
     assertClose(product, expected.data, 5e-4, 'matmul odd dimensions');
     checks.push('tiled matmul with non-aligned dimensions');
 
@@ -176,13 +193,18 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     const batchRows = 3;
     const batchInner = 4;
     const batchColumns = 2;
-    const batchLeft = Float32Array.from({ length: batchCount * batchRows * batchInner }, (_, index) => Math.sin(index * 0.09));
-    const batchRight = Float32Array.from({ length: batchCount * batchInner * batchColumns }, (_, index) => Math.cos(index * 0.11));
-    const batchExpected = new Tensor(batchLeft, [batchCount, batchRows, batchInner])
-      .matmul(new Tensor(batchRight, [batchCount, batchInner, batchColumns]));
-    const batchProduct = await timed(timings, 'batchedMatmul', () => backend.batchedMatmul(
-      batchLeft, batchRight, batchCount, batchRows, batchInner, batchColumns,
-    ));
+    const batchLeft = Float32Array.from({ length: batchCount * batchRows * batchInner }, (_, index) =>
+      Math.sin(index * 0.09),
+    );
+    const batchRight = Float32Array.from({ length: batchCount * batchInner * batchColumns }, (_, index) =>
+      Math.cos(index * 0.11),
+    );
+    const batchExpected = new Tensor(batchLeft, [batchCount, batchRows, batchInner]).matmul(
+      new Tensor(batchRight, [batchCount, batchInner, batchColumns]),
+    );
+    const batchProduct = await timed(timings, 'batchedMatmul', () =>
+      backend.batchedMatmul(batchLeft, batchRight, batchCount, batchRows, batchInner, batchColumns),
+    );
     assertClose(batchProduct, batchExpected.data, 5e-4, 'batched matmul');
     checks.push('batched matmul');
 
@@ -209,18 +231,21 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
         }
       }
     }
-    const stridedExpected = new Tensor(stridedLeft, [stridedBatchCount, stridedRows, stridedInner])
-      .matmul(new Tensor(compactRight, [stridedBatchCount, stridedInner, stridedColumns]));
-    const stridedProduct = await timed(timings, 'stridedBatchedMatmul', () => backend.batchedMatmulRightStrided(
-      stridedLeft,
-      stridedRight,
-      stridedBatchCount,
-      stridedRows,
-      stridedInner,
-      stridedColumns,
-      stridedRowStride,
-      stridedBatchStride,
-    ));
+    const stridedExpected = new Tensor(stridedLeft, [stridedBatchCount, stridedRows, stridedInner]).matmul(
+      new Tensor(compactRight, [stridedBatchCount, stridedInner, stridedColumns]),
+    );
+    const stridedProduct = await timed(timings, 'stridedBatchedMatmul', () =>
+      backend.batchedMatmulRightStrided(
+        stridedLeft,
+        stridedRight,
+        stridedBatchCount,
+        stridedRows,
+        stridedInner,
+        stridedColumns,
+        stridedRowStride,
+        stridedBatchStride,
+      ),
+    );
     assertClose(stridedProduct, stridedExpected.data, 5e-4, 'strided batched matmul');
     checks.push('strided batched matmul for fixed-capacity KV cache');
 
@@ -254,10 +279,7 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
 
     // Two optimizer steps validate moment carry-over and bias correction, not just step one.
     const initialParameters = Float32Array.from([1, -2, 0.5, 3]);
-    const gradients = [
-      Float32Array.from([0.2, -0.4, 0.1, 0.3]),
-      Float32Array.from([-0.1, 0.25, 0.05, -0.2]),
-    ];
+    const gradients = [Float32Array.from([0.2, -0.4, 0.1, 0.3]), Float32Array.from([-0.1, 0.25, 0.05, -0.2])];
     // Keep the CPU reference and GPU input independent. Tensor normally aliases
     // Float32Array input unless copy: true is requested; sharing this array makes
     // the CPU optimizer mutate the GPU's next-step input before dispatch.
@@ -270,13 +292,11 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     for (let index = 0; index < gradients.length; index += 1) {
       referenceParameter.grad = gradients[index]!.slice();
       referenceOptimizer.step([{ name: 'weight', tensor: referenceParameter }]);
-      const update = await backend.adamw(
-        gpuParameters,
-        gradients[index]!,
-        gpuFirstMoment,
-        gpuSecondMoment,
-        { step: index + 1, learningRate: 0.001, weightDecay: 0.01 },
-      );
+      const update = await backend.adamw(gpuParameters, gradients[index]!, gpuFirstMoment, gpuSecondMoment, {
+        step: index + 1,
+        learningRate: 0.001,
+        weightDecay: 0.01,
+      });
       gpuParameters = update.parameters;
       gpuFirstMoment = update.firstMoment;
       gpuSecondMoment = update.secondMoment;
@@ -286,21 +306,23 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
 
     // Diagnostic snapshot: all values below are already in scope and represent
     // the final state after the same two updates on GPU and CPU.
-    console.table(Array.from({ length: initialParameters.length }, (_, index) => ({
-      index,
-      initialParameter: initialParameters[index],
-      step1Gradient: gradients[0]![index],
-      step2Gradient: gradients[1]![index],
-      gpuParameter: gpuParameters[index],
-      cpuParameter: referenceParameter.data[index],
-      parameterAbsoluteError: Math.abs(gpuParameters[index]! - referenceParameter.data[index]!),
-      gpuFirstMoment: gpuFirstMoment[index],
-      cpuFirstMoment: referenceState.firstMoment[index],
-      firstMomentAbsoluteError: Math.abs(gpuFirstMoment[index]! - referenceState.firstMoment[index]!),
-      gpuSecondMoment: gpuSecondMoment[index],
-      cpuSecondMoment: referenceState.secondMoment[index],
-      secondMomentAbsoluteError: Math.abs(gpuSecondMoment[index]! - referenceState.secondMoment[index]!),
-    })));
+    console.table(
+      Array.from({ length: initialParameters.length }, (_, index) => ({
+        index,
+        initialParameter: initialParameters[index],
+        step1Gradient: gradients[0]![index],
+        step2Gradient: gradients[1]![index],
+        gpuParameter: gpuParameters[index],
+        cpuParameter: referenceParameter.data[index],
+        parameterAbsoluteError: Math.abs(gpuParameters[index]! - referenceParameter.data[index]!),
+        gpuFirstMoment: gpuFirstMoment[index],
+        cpuFirstMoment: referenceState.firstMoment[index],
+        firstMomentAbsoluteError: Math.abs(gpuFirstMoment[index]! - referenceState.firstMoment[index]!),
+        gpuSecondMoment: gpuSecondMoment[index],
+        cpuSecondMoment: referenceState.secondMoment[index],
+        secondMomentAbsoluteError: Math.abs(gpuSecondMoment[index]! - referenceState.secondMoment[index]!),
+      })),
+    );
 
     assertClose(gpuParameters, referenceParameter.data, 3e-5, 'AdamW parameters');
     assertClose(gpuFirstMoment, referenceState.firstMoment, 3e-5, 'AdamW first moment');
@@ -314,47 +336,62 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       { rows: 2, inner: 17, columns: 6 },
     ];
     await timed(timings, 'concurrentMatmul', async () => {
-      await Promise.all(concurrentCases.map(async (shape, caseIndex) => {
-        const a = Float32Array.from(
-          { length: shape.rows * shape.inner },
-          (_, index) => Math.sin((index + caseIndex) * 0.17),
-        );
-        const b = Float32Array.from(
-          { length: shape.inner * shape.columns },
-          (_, index) => Math.cos((index + caseIndex) * 0.11),
-        );
-        const cpu = new Tensor(a, [shape.rows, shape.inner])
-          .matmul(new Tensor(b, [shape.inner, shape.columns]));
-        const gpu = await backend.matmul(a, b, shape.rows, shape.inner, shape.columns);
-        assertClose(gpu, cpu.data, 5e-4, `concurrent matmul ${caseIndex}`);
-      }));
+      await Promise.all(
+        concurrentCases.map(async (shape, caseIndex) => {
+          const a = Float32Array.from({ length: shape.rows * shape.inner }, (_, index) =>
+            Math.sin((index + caseIndex) * 0.17),
+          );
+          const b = Float32Array.from({ length: shape.inner * shape.columns }, (_, index) =>
+            Math.cos((index + caseIndex) * 0.11),
+          );
+          const cpu = new Tensor(a, [shape.rows, shape.inner]).matmul(
+            new Tensor(b, [shape.inner, shape.columns]),
+          );
+          const gpu = await backend.matmul(a, b, shape.rows, shape.inner, shape.columns);
+          assertClose(gpu, cpu.data, 5e-4, `concurrent matmul ${caseIndex}`);
+        }),
+      );
     });
     checks.push('concurrent dispatch and pipeline reuse');
 
     // Exercise actual Transformer forward, asynchronous backward and GPU optimizer update.
-    const model = new Transformer({
-      vocabSize: 260,
-      dModel: 8,
-      numLayers: 1,
-      numHeads: 2,
-      contextLength: 16,
-      ffnDim: 16,
-      layerNormEpsilon: 1e-5,
-    }, 20261129);
+    const model = new Transformer(
+      {
+        vocabSize: 260,
+        dModel: 8,
+        numLayers: 1,
+        numHeads: 2,
+        contextLength: 16,
+        ffnDim: 16,
+        layerNormEpsilon: 1e-5,
+      },
+      20261129,
+    );
     const tokens = Int32Array.of(256, 82, 117, 115);
     const cpuLogits = model.forward(tokens, {
       batchSize: 1,
       sequenceLength: tokens.length,
       trackGradients: false,
     });
-    const gpuLogits = await model.forwardAsync(tokens, {
-      batchSize: 1,
-      sequenceLength: tokens.length,
-      trackGradients: false,
-    }, backend);
-    const cpuGpuMaxAbsoluteError = assertClose(gpuLogits.data, cpuLogits.data, 1e-3, 'Transformer forward parity');
+    const gpuLogits = await model.forwardAsync(
+      tokens,
+      {
+        batchSize: 1,
+        sequenceLength: tokens.length,
+        trackGradients: false,
+      },
+      backend,
+    );
+    const cpuGpuMaxAbsoluteError = assertClose(
+      gpuLogits.data,
+      cpuLogits.data,
+      1e-3,
+      'Transformer forward parity',
+    );
 
-    const dataset = new TokenDataset(['Rust futures are asynchronous computations. Poll returns Pending or Ready.']);
+    const dataset = new TokenDataset([
+      'Rust futures are asynchronous computations. Poll returns Pending or Ready.',
+    ]);
     const trainer = new Trainer(model, {
       batchSize: 1,
       sequenceLength: 4,
@@ -375,11 +412,14 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     const cpuParameterGradients = new Map(
       model.parameters.map((entry) => [entry.name, entry.tensor.grad!.slice()] as const),
     );
-    const gpuAutograd = await timed(
-      timings,
-      'transformerGpuAutogradForwardBackward',
-      () => computeTransformerGradientsWebGPU(
-        model, batch.inputs, batch.targets, batch.batchSize, batch.sequenceLength, backend,
+    const gpuAutograd = await timed(timings, 'transformerGpuAutogradForwardBackward', () =>
+      computeTransformerGradientsWebGPU(
+        model,
+        batch.inputs,
+        batch.targets,
+        batch.batchSize,
+        batch.sequenceLength,
+        backend,
       ),
     );
     assertClose(
@@ -415,12 +455,8 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     const multiBatchCpuGradients = new Map(
       model.parameters.map((entry) => [entry.name, entry.tensor.grad!.slice()] as const),
     );
-    const multiBatchGpu = await timed(
-      timings,
-      'transformerGpuAutogradBatch2',
-      () => computeTransformerGradientsWebGPU(
-        model, multiBatchInputs, multiBatchTargets, 2, 3, backend,
-      ),
+    const multiBatchGpu = await timed(timings, 'transformerGpuAutogradBatch2', () =>
+      computeTransformerGradientsWebGPU(model, multiBatchInputs, multiBatchTargets, 2, 3, backend),
     );
     assertClose(
       Float32Array.of(multiBatchGpu.loss),
@@ -445,20 +481,22 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     referenceModel.loadParameterState(model.getParameterState());
     const referenceTrainer = new Trainer(referenceModel, trainer.config);
     const referenceTraining = referenceTrainer.trainBatch(batch);
-    const training = await timed(
-      timings,
-      'transformerGpuTrainingStep',
-      () => trainer.trainBatchWebGPU(batch, backend),
+    const training = await timed(timings, 'transformerGpuTrainingStep', () =>
+      trainer.trainBatchWebGPU(batch, backend),
     );
 
     if (!Number.isFinite(training.loss) || !Number.isFinite(training.gradientNorm)) {
       throw new Error('GPU training produced a non-finite loss or gradient norm');
     }
     if (Math.abs(training.loss - gpuAutograd.loss) > 3e-3) {
-      throw new Error(`GPU Trainer loss changed before the first optimizer update: ${training.loss} vs ${gpuAutograd.loss}`);
+      throw new Error(
+        `GPU Trainer loss changed before the first optimizer update: ${training.loss} vs ${gpuAutograd.loss}`,
+      );
     }
     if (Math.abs(training.loss - referenceTraining.loss) > 3e-3) {
-      throw new Error(`GPU optimizer training loss differs from CPU reference: ${training.loss} vs ${referenceTraining.loss}`);
+      throw new Error(
+        `GPU optimizer training loss differs from CPU reference: ${training.loss} vs ${referenceTraining.loss}`,
+      );
     }
     assertClose(
       Float32Array.of(training.gradientNorm, training.clipScale),
@@ -469,16 +507,34 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     for (const parameter of model.parameters) {
       const reference = referenceModel.parameters.find((entry) => entry.name === parameter.name);
       if (reference === undefined) throw new Error(`Missing CPU optimizer parameter ${parameter.name}`);
-      assertClose(parameter.tensor.data, reference.tensor.data, 5e-3, `GPU AdamW parameter ${parameter.name}`);
+      assertClose(
+        parameter.tensor.data,
+        reference.tensor.data,
+        5e-3,
+        `GPU AdamW parameter ${parameter.name}`,
+      );
     }
     const gpuMoments = trainer.getState().optimizer.parameters;
     const cpuMoments = referenceTrainer.getState().optimizer.parameters;
-    if (gpuMoments.length !== cpuMoments.length) throw new Error('GPU AdamW moment count differs from CPU reference');
+    if (gpuMoments.length !== cpuMoments.length)
+      throw new Error('GPU AdamW moment count differs from CPU reference');
     for (let index = 0; index < gpuMoments.length; index += 1) {
-      assertClose(gpuMoments[index]!.firstMoment, cpuMoments[index]!.firstMoment, 5e-3, `GPU AdamW first moment ${gpuMoments[index]!.name}`);
-      assertClose(gpuMoments[index]!.secondMoment, cpuMoments[index]!.secondMoment, 5e-3, `GPU AdamW second moment ${gpuMoments[index]!.name}`);
+      assertClose(
+        gpuMoments[index]!.firstMoment,
+        cpuMoments[index]!.firstMoment,
+        5e-3,
+        `GPU AdamW first moment ${gpuMoments[index]!.name}`,
+      );
+      assertClose(
+        gpuMoments[index]!.secondMoment,
+        cpuMoments[index]!.secondMoment,
+        5e-3,
+        `GPU AdamW second moment ${gpuMoments[index]!.name}`,
+      );
     }
-    checks.push('Full Transformer GPU autograd matches CPU loss and every parameter gradient at batch sizes 1 and 2');
+    checks.push(
+      'Full Transformer GPU autograd matches CPU loss and every parameter gradient at batch sizes 1 and 2',
+    );
     checks.push('Device-resident AdamW parameters and moments match the CPU reference update');
     checks.push('Transformer CPU/GPU forward parity and one GPU-resident-graph training step');
 
@@ -498,7 +554,8 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       const reopenedStore = new CheckpointStore();
       try {
         const persistedBytes = await reopenedStore.load(checkpointId);
-        if (persistedBytes === undefined) throw new Error('IndexedDB checkpoint was not found after reopening the store');
+        if (persistedBytes === undefined)
+          throw new Error('IndexedDB checkpoint was not found after reopening the store');
         const resumedModel = new Transformer(model.config, 1);
         resumedTrainer = new Trainer(resumedModel, trainer.config);
         restoreCheckpoint(decodeCheckpoint(persistedBytes), resumedModel, resumedTrainer);
@@ -516,8 +573,10 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
         }
         const resumedOptimizer = resumedTrainer.getState().optimizer;
         const expectedOptimizer = trainer.getState().optimizer;
-        if (resumedOptimizer.step !== expectedOptimizer.step
-          || resumedOptimizer.parameters.length !== expectedOptimizer.parameters.length) {
+        if (
+          resumedOptimizer.step !== expectedOptimizer.step ||
+          resumedOptimizer.parameters.length !== expectedOptimizer.parameters.length
+        ) {
           throw new Error('IndexedDB resume restored a different optimizer state');
         }
         for (let index = 0; index < expectedOptimizer.parameters.length; index += 1) {
@@ -534,7 +593,9 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
             `IndexedDB resumed second moment ${expectedOptimizer.parameters[index]!.name}`,
           );
         }
-        checks.push('IndexedDB checkpoint survives store reopening and resumes GPU training deterministically');
+        checks.push(
+          'IndexedDB checkpoint survives store reopening and resumes GPU training deterministically',
+        );
       } finally {
         await reopenedStore.delete(checkpointId).catch(() => undefined);
         await reopenedStore.close();
@@ -548,33 +609,37 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     // causal-softmax, QKV cache-write, head-merge and last-row kernels.
     const residentDecoder = await WebGPUResidentDecoder.create(model, backend);
     try {
-      const residentPrefillLogits = await timed(
-        timings,
-        'transformerGpuResidentPrefill',
-        () => residentDecoder.prefill(tokens),
+      const residentPrefillLogits = await timed(timings, 'transformerGpuResidentPrefill', () =>
+        residentDecoder.prefill(tokens),
       );
-      const promptReference = await model.forwardAsync(tokens, {
-        batchSize: 1,
-        sequenceLength: tokens.length,
-        trackGradients: false,
-      }, backend);
+      const promptReference = await model.forwardAsync(
+        tokens,
+        {
+          batchSize: 1,
+          sequenceLength: tokens.length,
+          trackGradients: false,
+        },
+        backend,
+      );
       const promptReferenceLogits = promptReference.data.subarray(
         promptReference.data.length - model.config.vocabSize,
       );
       assertClose(residentPrefillLogits, promptReferenceLogits, 2e-3, 'GPU-resident prompt prefill logits');
 
       const nextToken = 91;
-      const residentDecodeLogits = await timed(
-        timings,
-        'transformerGpuResidentDecode',
-        () => residentDecoder.decode(nextToken, tokens.length),
+      const residentDecodeLogits = await timed(timings, 'transformerGpuResidentDecode', () =>
+        residentDecoder.decode(nextToken, tokens.length),
       );
       const extendedTokens = Int32Array.from([...tokens, nextToken]);
-      const extendedReference = await model.forwardAsync(extendedTokens, {
-        batchSize: 1,
-        sequenceLength: extendedTokens.length,
-        trackGradients: false,
-      }, backend);
+      const extendedReference = await model.forwardAsync(
+        extendedTokens,
+        {
+          batchSize: 1,
+          sequenceLength: extendedTokens.length,
+          trackGradients: false,
+        },
+        backend,
+      );
       const expectedDecodeLogits = extendedReference.data.subarray(
         extendedReference.data.length - model.config.vocabSize,
       );
@@ -593,19 +658,17 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
       stopAtEos: false,
       seed: 20261129,
     };
-    const referenceGeneration = await timed(
-      timings,
-      'transformerWebGPUGenerationReference',
-      () => generator.generateWebGPU('Rust async', generationOptions, backend),
+    const referenceGeneration = await timed(timings, 'transformerWebGPUGenerationReference', () =>
+      generator.generateWebGPU('Rust async', generationOptions, backend),
     );
-    const cachedGeneration = await timed(
-      timings,
-      'transformerWebGPUGenerationCached',
-      () => generator.generateWebGPUCached('Rust async', generationOptions, backend),
+    const cachedGeneration = await timed(timings, 'transformerWebGPUGenerationCached', () =>
+      generator.generateWebGPUCached('Rust async', generationOptions, backend),
     );
 
-    if (referenceGeneration.tokenIds.length !== cachedGeneration.tokenIds.length
-      || referenceGeneration.tokenIds.some((token, index) => token !== cachedGeneration.tokenIds[index])) {
+    if (
+      referenceGeneration.tokenIds.length !== cachedGeneration.tokenIds.length ||
+      referenceGeneration.tokenIds.some((token, index) => token !== cachedGeneration.tokenIds[index])
+    ) {
       throw new Error('Cached WebGPU generation diverged from the uncached reference');
     }
     checks.push('GPU-resident incremental KV-cache generation parity without context rollover');
@@ -616,8 +679,10 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     const rolloverOptions = { ...generationOptions, maxNewTokens: 8 };
     const rolloverReference = await generator.generateWebGPU('Rust async', rolloverOptions, backend);
     const rolloverCached = await generator.generateWebGPUCached('Rust async', rolloverOptions, backend);
-    if (rolloverReference.tokenIds.length !== rolloverCached.tokenIds.length
-      || rolloverReference.tokenIds.some((token, index) => token !== rolloverCached.tokenIds[index])) {
+    if (
+      rolloverReference.tokenIds.length !== rolloverCached.tokenIds.length ||
+      rolloverReference.tokenIds.some((token, index) => token !== rolloverCached.tokenIds[index])
+    ) {
       throw new Error('Cached WebGPU generation diverged after context-window rollover');
     }
     checks.push('GPU-resident KV-cache parity across context rollover');
@@ -705,7 +770,9 @@ export async function runWebGPUSmokeTest(): Promise<WebGPUSmokeReport> {
     } finally {
       await graph.dispose();
     }
-    checks.push('GPU-resident reverse-mode autograd: matmul, GELU, LayerNorm, gradient accumulation and scalar loss');
+    checks.push(
+      'GPU-resident reverse-mode autograd: matmul, GELU, LayerNorm, gradient accumulation and scalar loss',
+    );
 
     await trainer.disposeWebGPUState(backend);
     if (resumedTrainer !== undefined) await resumedTrainer.disposeWebGPUState(backend);

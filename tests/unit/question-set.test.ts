@@ -31,7 +31,10 @@ test('question-set evaluation reports macro and micro concept coverage', () => {
   assert.equal(result.microScore, 2 / 3);
   assert.equal(result.matchedConcepts, 2);
   assert.equal(result.expectedConcepts, 3);
-  assert.deepEqual(result.perQuestion.map((entry) => entry.id), ['await', 'pin']);
+  assert.deepEqual(
+    result.perQuestion.map((entry) => entry.id),
+    ['await', 'pin'],
+  );
 });
 
 test('question-set evaluation rejects incomplete, duplicate and unknown answers', () => {
@@ -40,17 +43,19 @@ test('question-set evaluation rejects incomplete, duplicate and unknown answers'
     /does not match question count/,
   );
   assert.throws(
-    () => evaluateQuestionSet(questions, [
-      { questionId: 'await', text: 'Await suspends.' },
-      { questionId: 'await', text: 'Another answer.' },
-    ]),
+    () =>
+      evaluateQuestionSet(questions, [
+        { questionId: 'await', text: 'Await suspends.' },
+        { questionId: 'await', text: 'Another answer.' },
+      ]),
     /Duplicate generated answer/,
   );
   assert.throws(
-    () => evaluateQuestionSet(questions, [
-      { questionId: 'await', text: 'Await suspends.' },
-      { questionId: 'other', text: 'Unknown question.' },
-    ]),
+    () =>
+      evaluateQuestionSet(questions, [
+        { questionId: 'await', text: 'Await suspends.' },
+        { questionId: 'other', text: 'Unknown question.' },
+      ]),
     /unknown question/,
   );
 });

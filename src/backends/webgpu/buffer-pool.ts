@@ -73,8 +73,7 @@ export class GpuBufferPool {
       const key = `${buffer.size}:${buffer.usage}`;
       const bucket = this.available.get(key) ?? [];
 
-      if (bucket.length >= this.maxBuffersPerBucket
-        || this.cachedBytes + buffer.size > this.maxCachedBytes) {
+      if (bucket.length >= this.maxBuffersPerBucket || this.cachedBytes + buffer.size > this.maxCachedBytes) {
         buffer.destroy();
       } else {
         bucket.push(buffer);
@@ -122,9 +121,19 @@ export class GpuBufferPool {
     return this.cachedBytes;
   }
 
-  get acquireCount(): number { return this.totalAcquireCount; }
-  get reuseCount(): number { return this.totalReuseCount; }
-  get createdCount(): number { return this.totalCreatedCount; }
-  get peakLeasedByteLength(): number { return this.peakLeasedBytes; }
-  get leasedByteLength(): number { return this.leasedBytes; }
+  get acquireCount(): number {
+    return this.totalAcquireCount;
+  }
+  get reuseCount(): number {
+    return this.totalReuseCount;
+  }
+  get createdCount(): number {
+    return this.totalCreatedCount;
+  }
+  get peakLeasedByteLength(): number {
+    return this.peakLeasedBytes;
+  }
+  get leasedByteLength(): number {
+    return this.leasedBytes;
+  }
 }

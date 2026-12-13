@@ -39,9 +39,11 @@ function supportsGpuAutogradBackend(
   backend: AsyncMathBackend & AdamWBackend,
 ): backend is AsyncMathBackend & AdamWBackend & GpuAutogradBackend {
   const candidate = backend as Partial<GpuAutogradBackend>;
-  return typeof candidate.createCommandBatch === 'function'
-    && typeof candidate.createGpuTensor === 'function'
-    && typeof candidate.readGpuTensor === 'function';
+  return (
+    typeof candidate.createCommandBatch === 'function' &&
+    typeof candidate.createGpuTensor === 'function' &&
+    typeof candidate.readGpuTensor === 'function'
+  );
 }
 
 interface GpuTrainingState {
@@ -55,9 +57,11 @@ function supportsGpuTrainingBackend(
   backend: AsyncMathBackend & AdamWBackend,
 ): backend is AsyncMathBackend & AdamWBackend & GpuTrainingBackend {
   const candidate = backend as Partial<GpuTrainingBackend>;
-  return supportsGpuAutogradBackend(backend)
-    && typeof candidate.adamwStepDevice === 'function'
-    && typeof candidate.globalGradientNormDevice === 'function';
+  return (
+    supportsGpuAutogradBackend(backend) &&
+    typeof candidate.adamwStepDevice === 'function' &&
+    typeof candidate.globalGradientNormDevice === 'function'
+  );
 }
 
 export class Trainer {
@@ -77,9 +81,11 @@ export class Trainer {
       throw new RangeError('batchSize must be a positive integer');
     }
 
-    if (!Number.isSafeInteger(config.sequenceLength)
-      || config.sequenceLength <= 0
-      || config.sequenceLength > model.config.contextLength) {
+    if (
+      !Number.isSafeInteger(config.sequenceLength) ||
+      config.sequenceLength <= 0 ||
+      config.sequenceLength > model.config.contextLength
+    ) {
       throw new RangeError(`sequenceLength must be in [1, ${model.config.contextLength}]`);
     }
 
@@ -91,13 +97,16 @@ export class Trainer {
   }
 
   trainBatch(batch: TrainingBatch): TrainingStepResult {
-    if (this.gpuTrainingActive || this.gpuStateDirty) throw new Error('Synchronize or restore WebGPU state before running CPU training');
+    if (this.gpuTrainingActive || this.gpuStateDirty)
+      throw new Error('Synchronize or restore WebGPU state before running CPU training');
     if (batch.batchSize !== this.config.batchSize || batch.sequenceLength !== this.config.sequenceLength) {
       throw new RangeError('Training batch dimensions do not match trainer configuration');
     }
 
-    if (batch.inputs.length !== batch.batchSize * batch.sequenceLength
-      || batch.targets.length !== batch.inputs.length) {
+    if (
+      batch.inputs.length !== batch.batchSize * batch.sequenceLength ||
+      batch.targets.length !== batch.inputs.length
+    ) {
       throw new RangeError('Training batch arrays do not match batch dimensions');
     }
 
@@ -132,7 +141,8 @@ export class Trainer {
     batch: TrainingBatch,
     backend: AsyncMathBackend & AdamWBackend,
   ): Promise<TrainingStepResult> {
-    if (this.gpuTrainingActive) throw new Error('A WebGPU training operation is already active for this trainer');
+    if (this.gpuTrainingActive)
+      throw new Error('A WebGPU training operation is already active for this trainer');
     this.gpuTrainingActive = true;
     try {
       const result = await this.trainBatchWebGPUInternal(batch, backend);
@@ -158,8 +168,10 @@ export class Trainer {
       throw new RangeError('Training batch dimensions do not match trainer configuration');
     }
 
-    if (batch.inputs.length !== batch.batchSize * batch.sequenceLength
-      || batch.targets.length !== batch.inputs.length) {
+    if (
+      batch.inputs.length !== batch.batchSize * batch.sequenceLength ||
+      batch.targets.length !== batch.inputs.length
+    ) {
       throw new RangeError('Training batch arrays do not match batch dimensions');
     }
 
@@ -168,10 +180,14 @@ export class Trainer {
     }
 
     this.model.zeroGrad();
-    const logits = await this.model.forwardAsync(batch.inputs, {
-      batchSize: batch.batchSize,
-      sequenceLength: batch.sequenceLength,
-    }, backend);
+    const logits = await this.model.forwardAsync(
+      batch.inputs,
+      {
+        batchSize: batch.batchSize,
+        sequenceLength: batch.sequenceLength,
+      },
+      backend,
+    );
     const loss = crossEntropy(logits, batch.targets);
 
     if (!Number.isFinite(loss.data[0])) {
@@ -206,9 +222,11 @@ export class Trainer {
       { parameterTensors: state.parameters, retainGradientTensors: true },
     );
     if (!Number.isFinite(result.loss) || result.gradientTensors === undefined) {
-      await Promise.all([...(result.gradientTensors?.values() ?? [])].map(async (tensor) => {
-        if (!tensor.isDisposed) await tensor.dispose().catch(() => undefined);
-      }));
+      await Promise.all(
+        [...(result.gradientTensors?.values() ?? [])].map(async (tensor) => {
+          if (!tensor.isDisposed) await tensor.dispose().catch(() => undefined);
+        }),
+      );
       throw new RangeError('GPU training did not produce finite loss and resident gradients');
     }
 
@@ -252,9 +270,11 @@ export class Trainer {
         clipScale: update.clipScale,
       };
     } finally {
-      await Promise.all([...result.gradientTensors.values()].map(async (tensor) => {
-        if (!tensor.isDisposed) await tensor.dispose();
-      }));
+      await Promise.all(
+        [...result.gradientTensors.values()].map(async (tensor) => {
+          if (!tensor.isDisposed) await tensor.dispose();
+        }),
+      );
     }
   }
 
@@ -283,11 +303,14 @@ export class Trainer {
     try {
       for (const parameter of this.model.parameters) {
         const saved = savedMoments.get(parameter.name);
-        parameters.set(parameter.name, backend.createGpuTensor(
-          parameter.tensor.data,
-          parameter.tensor.shape,
-          `training-parameter:${parameter.name}`,
-        ));
+        parameters.set(
+          parameter.name,
+          backend.createGpuTensor(
+            parameter.tensor.data,
+            parameter.tensor.shape,
+            `training-parameter:${parameter.name}`,
+          ),
+        );
         moments.set(parameter.name, {
           first: backend.createGpuTensor(
             saved?.firstMoment ?? new Float32Array(parameter.tensor.size),
@@ -302,12 +325,14 @@ export class Trainer {
         });
       }
     } catch (error) {
-      await Promise.all([
-        ...parameters.values(),
-        ...[...moments.values()].flatMap((entry) => [entry.first, entry.second]),
-      ].map(async (tensor) => {
-        if (!tensor.isDisposed) await tensor.dispose().catch(() => undefined);
-      }));
+      await Promise.all(
+        [
+          ...parameters.values(),
+          ...[...moments.values()].flatMap((entry) => [entry.first, entry.second]),
+        ].map(async (tensor) => {
+          if (!tensor.isDisposed) await tensor.dispose().catch(() => undefined);
+        }),
+      );
       throw error;
     }
 
@@ -335,9 +360,11 @@ export class Trainer {
       ...state.parameters.values(),
       ...[...state.moments.values()].flatMap((entry) => [entry.first, entry.second]),
     ];
-    await Promise.all(tensors.map(async (tensor) => {
-      if (!tensor.isDisposed) await tensor.dispose().catch(() => undefined);
-    }));
+    await Promise.all(
+      tensors.map(async (tensor) => {
+        if (!tensor.isDisposed) await tensor.dispose().catch(() => undefined);
+      }),
+    );
   }
 
   /** Releases this trainer's resident parameters and AdamW moments after syncing any pending step. */
@@ -365,30 +392,37 @@ export class Trainer {
   private async syncWebGPUStateInternal(backend: GpuTrainingBackend): Promise<void> {
     const state = this.gpuTrainingStates.get(backend);
     if (state === undefined) return;
-    const parameterValues = await Promise.all(this.model.parameters.map(async (parameter) => {
-      const tensor = state.parameters.get(parameter.name);
-      if (tensor === undefined) throw new Error(`Missing resident GPU parameter ${parameter.name}`);
-      return backend.readGpuTensor(tensor);
-    }));
-    const momentValues = await Promise.all(this.model.parameters.map(async (parameter) => {
-      const moments = state.moments.get(parameter.name);
-      if (moments === undefined) throw new Error(`Missing resident GPU optimizer state ${parameter.name}`);
-      const [firstMoment, secondMoment] = await Promise.all([
-        backend.readGpuTensor(moments.first),
-        backend.readGpuTensor(moments.second),
-      ]);
-      return { name: parameter.name, firstMoment, secondMoment };
-    }));
+    const parameterValues = await Promise.all(
+      this.model.parameters.map(async (parameter) => {
+        const tensor = state.parameters.get(parameter.name);
+        if (tensor === undefined) throw new Error(`Missing resident GPU parameter ${parameter.name}`);
+        return backend.readGpuTensor(tensor);
+      }),
+    );
+    const momentValues = await Promise.all(
+      this.model.parameters.map(async (parameter) => {
+        const moments = state.moments.get(parameter.name);
+        if (moments === undefined) throw new Error(`Missing resident GPU optimizer state ${parameter.name}`);
+        const [firstMoment, secondMoment] = await Promise.all([
+          backend.readGpuTensor(moments.first),
+          backend.readGpuTensor(moments.second),
+        ]);
+        return { name: parameter.name, firstMoment, secondMoment };
+      }),
+    );
 
     for (let index = 0; index < this.model.parameters.length; index += 1) {
       this.model.parameters[index]!.tensor.data.set(parameterValues[index]!);
     }
     const current = this.optimizer.getState();
-    this.optimizer.loadState({
-      step: state.step,
-      config: current.config,
-      parameters: momentValues,
-    }, this.model.parameters);
+    this.optimizer.loadState(
+      {
+        step: state.step,
+        config: current.config,
+        parameters: momentValues,
+      },
+      this.model.parameters,
+    );
     this.gpuStateDirty = false;
   }
 
@@ -449,7 +483,8 @@ export class Trainer {
     if (!Number.isSafeInteger(numberOfSteps) || numberOfSteps < 0) {
       throw new RangeError('numberOfSteps must be a non-negative safe integer');
     }
-    if (this.gpuTrainingActive) throw new Error('A WebGPU training operation is already active for this trainer');
+    if (this.gpuTrainingActive)
+      throw new Error('A WebGPU training operation is already active for this trainer');
     this.gpuTrainingActive = true;
 
     let completedSteps = 0;
@@ -463,11 +498,7 @@ export class Trainer {
           break;
         }
 
-        const batch = dataset.sampleBatch(
-          this.config.batchSize,
-          this.config.sequenceLength,
-          this.random,
-        );
+        const batch = dataset.sampleBatch(this.config.batchSize, this.config.sequenceLength, this.random);
         const stepStarted = performance.now();
         const result = await this.trainBatchWebGPUInternal(batch, backend);
         const elapsedMilliseconds = performance.now() - stepStarted;
@@ -493,7 +524,8 @@ export class Trainer {
     numberOfSteps: number,
     callbacks: TrainingCallbacks = {},
   ): Promise<TrainingRunResult> {
-    if (this.gpuTrainingActive || this.gpuStateDirty) throw new Error('Synchronize or restore WebGPU state before running CPU training');
+    if (this.gpuTrainingActive || this.gpuStateDirty)
+      throw new Error('Synchronize or restore WebGPU state before running CPU training');
     if (!Number.isSafeInteger(numberOfSteps) || numberOfSteps < 0) {
       throw new RangeError('numberOfSteps must be a non-negative safe integer');
     }
@@ -509,11 +541,7 @@ export class Trainer {
         break;
       }
 
-      const batch = dataset.sampleBatch(
-        this.config.batchSize,
-        this.config.sequenceLength,
-        this.random,
-      );
+      const batch = dataset.sampleBatch(this.config.batchSize, this.config.sequenceLength, this.random);
       const stepStarted = performance.now();
       const result = this.trainBatch(batch);
       const elapsedMilliseconds = performance.now() - stepStarted;
@@ -544,11 +572,7 @@ export class Trainer {
     const evaluationRandom = new Random(this.evaluationRandom.getState());
 
     for (let index = 0; index < batches; index += 1) {
-      const batch = dataset.sampleBatch(
-        this.config.batchSize,
-        this.config.sequenceLength,
-        evaluationRandom,
-      );
+      const batch = dataset.sampleBatch(this.config.batchSize, this.config.sequenceLength, evaluationRandom);
       const logits = this.model.forward(batch.inputs, {
         batchSize: batch.batchSize,
         sequenceLength: batch.sequenceLength,
@@ -577,7 +601,9 @@ export class Trainer {
     optimizer: ReturnType<AdamW['getState']>;
   } {
     if (this.gpuStateDirty) {
-      throw new Error('Wait for WebGPU training to finish and synchronize state before reading trainer state');
+      throw new Error(
+        'Wait for WebGPU training to finish and synchronize state before reading trainer state',
+      );
     }
     return {
       step: this.steps,
@@ -590,7 +616,8 @@ export class Trainer {
   }
 
   loadState(state: ReturnType<Trainer['getState']>): void {
-    if (this.gpuTrainingActive) throw new Error('Cannot restore trainer state while WebGPU training is active');
+    if (this.gpuTrainingActive)
+      throw new Error('Cannot restore trainer state while WebGPU training is active');
     if (!Number.isSafeInteger(state.step) || state.step < 0) {
       throw new RangeError('Trainer step must be a non-negative safe integer');
     }

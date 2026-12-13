@@ -16,8 +16,16 @@ test('matmul agrees with ml-matrix reference', () => {
   const left = new Tensor(leftValues, [2, 3]);
   const right = new Tensor(rightValues, [3, 2]);
   const actual = left.matmul(right);
-  const expected = new Matrix([[1, 2, 3], [4, 5, 6]])
-    .mmul(new Matrix([[7, 8], [9, 10], [11, 12]]));
+  const expected = new Matrix([
+    [1, 2, 3],
+    [4, 5, 6],
+  ]).mmul(
+    new Matrix([
+      [7, 8],
+      [9, 10],
+      [11, 12],
+    ]),
+  );
 
   for (let index = 0; index < actual.size; index += 1) {
     close(actual.data[index]!, expected.get(Math.floor(index / 2), index % 2));
@@ -37,10 +45,21 @@ test('softmax remains stable for large logits and its gradient sums to zero', ()
   const input = new Tensor([1000, 1001, 999], [3], { requiresGrad: true });
   const output = softmax(input);
 
-  close(output.data.reduce((sum, value) => sum + value, 0), 1, 1e-6);
+  close(
+    output.data.reduce((sum, value) => sum + value, 0),
+    1,
+    1e-6,
+  );
   assert.ok([...output.data].every(Number.isFinite));
-  output.mul(new Tensor([1, 2, 3], [3])).sum().backward();
-  close(input.grad!.reduce((sum, value) => sum + value, 0), 0, 1e-6);
+  output
+    .mul(new Tensor([1, 2, 3], [3]))
+    .sum()
+    .backward();
+  close(
+    input.grad!.reduce((sum, value) => sum + value, 0),
+    0,
+    1e-6,
+  );
 });
 
 test('layer normalization produces zero-mean normalized rows', () => {
@@ -62,17 +81,16 @@ test('cross entropy is finite and computes the expected gradient', () => {
   assert.ok(loss.data[0]! > 0 && Number.isFinite(loss.data[0]));
   loss.backward();
 
-  close(logits.grad!.reduce((sum, value) => sum + value, 0), 0, 1e-6);
+  close(
+    logits.grad!.reduce((sum, value) => sum + value, 0),
+    0,
+    1e-6,
+  );
   assert.ok(logits.grad![0]! < 0);
 });
 
 test('batched matmul broadcasts a shared right-hand matrix', () => {
-  const left = new Tensor([
-    1, 2,
-    3, 4,
-    5, 6,
-    7, 8,
-  ], [2, 2, 2]);
+  const left = new Tensor([1, 2, 3, 4, 5, 6, 7, 8], [2, 2, 2]);
   const right = new Tensor([1, 0, 0, 1], [2, 2]);
   const output = left.matmul(right);
 
@@ -98,11 +116,7 @@ test('batched matmul backward reduces gradients across broadcast batches', () =>
 });
 
 test('embedding backward accumulates repeated token occurrences', () => {
-  const weight = new Tensor([
-    1, 2,
-    3, 4,
-    5, 6,
-  ], [3, 2], { requiresGrad: true });
+  const weight = new Tensor([1, 2, 3, 4, 5, 6], [3, 2], { requiresGrad: true });
   const output = Tensor.embedding(weight, Int32Array.of(1, 1, 2), [3]);
   output.sum().backward();
 

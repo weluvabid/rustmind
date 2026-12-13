@@ -5,7 +5,8 @@ export interface ConceptCoverageResult {
 }
 
 function normalizeConcept(value: string): string {
-  return value.toLocaleLowerCase('en-US')
+  return value
+    .toLocaleLowerCase('en-US')
     .replace(/[^a-z0-9]+/gu, ' ')
     .trim()
     .replace(/\s+/gu, ' ');

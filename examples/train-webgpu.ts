@@ -31,15 +31,18 @@ export async function trainRustAsyncInBrowser(
     validationDocuments.map((document) => `${document.title}\n\n${document.content}`),
   );
   // A reduced profile keeps the first browser experiment practical.
-  const model = new Transformer({
-    vocabSize: 260,
-    dModel: 32,
-    numLayers: 2,
-    numHeads: 4,
-    contextLength: 64,
-    ffnDim: 128,
-    layerNormEpsilon: 1e-5,
-  }, 20261129);
+  const model = new Transformer(
+    {
+      vocabSize: 260,
+      dModel: 32,
+      numLayers: 2,
+      numHeads: 4,
+      contextLength: 64,
+      ffnDim: 128,
+      layerNormEpsilon: 1e-5,
+    },
+    20261129,
+  );
   const trainer = new Trainer(model, {
     batchSize: 2,
     sequenceLength: 48,

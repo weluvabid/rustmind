@@ -74,7 +74,10 @@ function reserveKVCache(
 
       const sourceOffset = head * cache.capacity * headDimension;
       const targetOffset = head * capacity * headDimension;
-      value.set(previous.value.subarray(sourceOffset, sourceOffset + cache.length * headDimension), targetOffset);
+      value.set(
+        previous.value.subarray(sourceOffset, sourceOffset + cache.length * headDimension),
+        targetOffset,
+      );
     }
 
     return { key, value };
@@ -123,7 +126,10 @@ function writeCompactKV(
 
     const sourceOffset = head * sequenceLength * headDimension;
     const targetOffset = head * capacity * headDimension;
-    layer.value.set(valueValues.subarray(sourceOffset, sourceOffset + sequenceLength * headDimension), targetOffset);
+    layer.value.set(
+      valueValues.subarray(sourceOffset, sourceOffset + sequenceLength * headDimension),
+      targetOffset,
+    );
   }
 }
 
@@ -146,8 +152,8 @@ function matmulRightStrided(
       for (let column = 0; column < columns; column += 1) {
         let sum = 0;
         for (let index = 0; index < inner; index += 1) {
-          sum += left[leftBatch + row * inner + index]!
-            * right[rightBatch + index * rightRowStride + column]!;
+          sum +=
+            left[leftBatch + row * inner + index]! * right[rightBatch + index * rightRowStride + column]!;
         }
         output[outputBatch + row * columns + column] = sum;
       }
@@ -169,12 +175,17 @@ async function matmulRightStridedAsync(
 ): Promise<Float32Array> {
   if (backend.batchedMatmulRightStrided !== undefined) {
     return backend.batchedMatmulRightStrided(
-      left, right, batchCount, rows, inner, columns, rightRowStride, rightBatchStride,
+      left,
+      right,
+      batchCount,
+      rows,
+      inner,
+      columns,
+      rightRowStride,
+      rightBatchStride,
     );
   }
-  return matmulRightStrided(
-    left, right, batchCount, rows, inner, columns, rightRowStride, rightBatchStride,
-  );
+  return matmulRightStrided(left, right, batchCount, rows, inner, columns, rightRowStride, rightBatchStride);
 }
 
 function initializeLinear(
@@ -218,7 +229,6 @@ async function linearAsync(
     : Tensor.noGrad(() => projected.add(parameters.bias));
 }
 
-
 function validateKVCache(
   cache: TransformerKVCache,
   layerCount: number,
@@ -226,23 +236,31 @@ function validateKVCache(
   headDimension: number,
   contextLength: number,
 ): void {
-  if (!Number.isSafeInteger(cache.length) || cache.length < 0 || cache.length > contextLength
-    || !Number.isSafeInteger(cache.capacity) || cache.capacity < cache.length
-    || cache.capacity > contextLength
-    || cache.layers.length !== layerCount) {
+  if (
+    !Number.isSafeInteger(cache.length) ||
+    cache.length < 0 ||
+    cache.length > contextLength ||
+    !Number.isSafeInteger(cache.capacity) ||
+    cache.capacity < cache.length ||
+    cache.capacity > contextLength ||
+    cache.layers.length !== layerCount
+  ) {
     throw new RangeError('Invalid or full Transformer KV cache');
   }
 
   const expectedStorageLength = heads * headDimension * cache.capacity;
 
   for (const [index, layer] of cache.layers.entries()) {
-    if (!(layer.key instanceof Float32Array) || !(layer.value instanceof Float32Array)
-      || layer.key.length !== expectedStorageLength || layer.value.length !== expectedStorageLength) {
+    if (
+      !(layer.key instanceof Float32Array) ||
+      !(layer.value instanceof Float32Array) ||
+      layer.key.length !== expectedStorageLength ||
+      layer.value.length !== expectedStorageLength
+    ) {
       throw new RangeError(`Invalid KV cache storage for layer ${index}`);
     }
   }
 }
-
 
 export class Transformer {
   readonly config: ModelConfig;
@@ -261,11 +279,12 @@ export class Transformer {
     this.config = Object.freeze({ ...config });
     const random = new Random(seed);
     const embeddingScale = 0.02;
-    this.tokenEmbedding = Tensor.randn(
-      [config.vocabSize, config.dModel], random, embeddingScale, true,
-    );
+    this.tokenEmbedding = Tensor.randn([config.vocabSize, config.dModel], random, embeddingScale, true);
     this.positionEmbedding = Tensor.randn(
-      [config.contextLength, config.dModel], random, embeddingScale, true,
+      [config.contextLength, config.dModel],
+      random,
+      embeddingScale,
+      true,
     );
 
     const blocks: TransformerBlockParameters[] = [];
@@ -358,18 +377,25 @@ export class Transformer {
     for (const block of this.blocks) {
       const normalized = layerNorm(hidden, block.attentionNorm, layerNormEpsilon);
       const qkv = linear(normalized, block.qkv);
-      const query = qkv.sliceLastDim(0, dModel)
+      const query = qkv
+        .sliceLastDim(0, dModel)
         .reshape([batchSize, sequenceLength, numHeads, headDimension])
         .permute([0, 2, 1, 3]);
-      const key = qkv.sliceLastDim(dModel, dModel * 2)
+      const key = qkv
+        .sliceLastDim(dModel, dModel * 2)
         .reshape([batchSize, sequenceLength, numHeads, headDimension])
         .permute([0, 2, 3, 1]);
-      const value = qkv.sliceLastDim(dModel * 2, dModel * 3)
+      const value = qkv
+        .sliceLastDim(dModel * 2, dModel * 3)
         .reshape([batchSize, sequenceLength, numHeads, headDimension])
         .permute([0, 2, 1, 3]);
-      const scores = query.matmul(key).mul(1 / Math.sqrt(headDimension)).add(mask);
+      const scores = query
+        .matmul(key)
+        .mul(1 / Math.sqrt(headDimension))
+        .add(mask);
       const weights = scores.softmax();
-      const attended = weights.matmul(value)
+      const attended = weights
+        .matmul(value)
         .permute([0, 2, 1, 3])
         .reshape([batchSize, sequenceLength, dModel]);
       const attentionOutput = linear(attended, block.attentionOutput);
@@ -434,13 +460,16 @@ export class Transformer {
         trackGradients,
       );
       const qkv = await linearAsync(normalized, block.qkv, backend, trackGradients);
-      const query = qkv.sliceLastDim(0, dModel)
+      const query = qkv
+        .sliceLastDim(0, dModel)
         .reshape([batchSize, sequenceLength, numHeads, headDimension])
         .permute([0, 2, 1, 3]);
-      const key = qkv.sliceLastDim(dModel, dModel * 2)
+      const key = qkv
+        .sliceLastDim(dModel, dModel * 2)
         .reshape([batchSize, sequenceLength, numHeads, headDimension])
         .permute([0, 2, 3, 1]);
-      const value = qkv.sliceLastDim(dModel * 2, dModel * 3)
+      const value = qkv
+        .sliceLastDim(dModel * 2, dModel * 3)
         .reshape([batchSize, sequenceLength, numHeads, headDimension])
         .permute([0, 2, 1, 3]);
       const scores = (await query.matmulAsync(key, backend, trackGradients))
@@ -460,8 +489,9 @@ export class Transformer {
         layerNormEpsilon,
         trackGradients,
       );
-      const feedForward = await (await linearAsync(feedForwardInput, block.feedForwardIn, backend, trackGradients))
-        .geluAsync(backend, trackGradients);
+      const feedForward = await (
+        await linearAsync(feedForwardInput, block.feedForwardIn, backend, trackGradients)
+      ).geluAsync(backend, trackGradients);
       hidden = hidden.add(await linearAsync(feedForward, block.feedForwardOut, backend, trackGradients));
     }
 
@@ -522,23 +552,33 @@ export class Transformer {
     try {
       const embeddedTokens = Tensor.embedding(this.tokenEmbedding, tokenIds, [1, sequenceLength]).detach();
       const positions = Int32Array.from({ length: sequenceLength }, (_, index) => index);
-      const embeddedPositions = Tensor.embedding(this.positionEmbedding, positions, [1, sequenceLength]).detach();
+      const embeddedPositions = Tensor.embedding(this.positionEmbedding, positions, [
+        1,
+        sequenceLength,
+      ]).detach();
       let hidden = embeddedTokens.add(embeddedPositions);
       const headDimension = dModel / numHeads;
       const mask = this.getCausalMask(sequenceLength);
       for (let layer = 0; layer < this.blocks.length; layer += 1) {
         const block = this.blocks[layer]!;
         const normalized = await hidden.layerNormAsync(
-          block.attentionNorm.gamma, block.attentionNorm.beta, backend, layerNormEpsilon, false,
+          block.attentionNorm.gamma,
+          block.attentionNorm.beta,
+          backend,
+          layerNormEpsilon,
+          false,
         );
         const qkv = await linearAsync(normalized, block.qkv, backend, false);
-        const query = qkv.sliceLastDim(0, dModel)
+        const query = qkv
+          .sliceLastDim(0, dModel)
           .reshape([1, sequenceLength, numHeads, headDimension])
           .permute([0, 2, 1, 3]);
-        const key = qkv.sliceLastDim(dModel, dModel * 2)
+        const key = qkv
+          .sliceLastDim(dModel, dModel * 2)
           .reshape([1, sequenceLength, numHeads, headDimension])
           .permute([0, 2, 3, 1]);
-        const value = qkv.sliceLastDim(dModel * 2, dModel * 3)
+        const value = qkv
+          .sliceLastDim(dModel * 2, dModel * 3)
           .reshape([1, sequenceLength, numHeads, headDimension])
           .permute([0, 2, 1, 3]);
         const scores = (await query.matmulAsync(key, backend, false))
@@ -551,28 +591,45 @@ export class Transformer {
         hidden = hidden.add(await linearAsync(attended, block.attentionOutput, backend, false));
 
         const feedForwardInput = await hidden.layerNormAsync(
-          block.feedForwardNorm.gamma, block.feedForwardNorm.beta, backend, layerNormEpsilon, false,
+          block.feedForwardNorm.gamma,
+          block.feedForwardNorm.beta,
+          backend,
+          layerNormEpsilon,
+          false,
         );
-        const feedForward = await (await linearAsync(feedForwardInput, block.feedForwardIn, backend, false))
-          .geluAsync(backend, false);
+        const feedForward = await (
+          await linearAsync(feedForwardInput, block.feedForwardIn, backend, false)
+        ).geluAsync(backend, false);
         hidden = hidden.add(await linearAsync(feedForward, block.feedForwardOut, backend, false));
         writeCompactKV(
-          reserved.layers[layer]!, key.data, value.data,
-          numHeads, headDimension, sequenceLength, reserved.capacity,
+          reserved.layers[layer]!,
+          key.data,
+          value.data,
+          numHeads,
+          headDimension,
+          sequenceLength,
+          reserved.capacity,
         );
       }
 
       const normalizedOutput = await hidden.layerNormAsync(
-        this.finalNorm.gamma, this.finalNorm.beta, backend, layerNormEpsilon, false,
+        this.finalNorm.gamma,
+        this.finalNorm.beta,
+        backend,
+        layerNormEpsilon,
+        false,
       );
       const sequenceLogits = await normalizedOutput.matmulAsync(
-        this.tokenEmbedding.transpose(), backend, false,
+        this.tokenEmbedding.transpose(),
+        backend,
+        false,
       );
       const finalLogitOffset = (sequenceLength - 1) * vocabSize;
-      const logits = new Tensor(
-        sequenceLogits.data.slice(finalLogitOffset, finalLogitOffset + vocabSize),
-        [1, 1, vocabSize],
-      );
+      const logits = new Tensor(sequenceLogits.data.slice(finalLogitOffset, finalLogitOffset + vocabSize), [
+        1,
+        1,
+        vocabSize,
+      ]);
 
       if (reserved.capacity !== cache.capacity) {
         for (let index = 0; index < reserved.layers.length; index += 1) {
@@ -609,11 +666,7 @@ export class Transformer {
     const reserved = reserveKVCache(cache, cache.length + 1, numHeads, headDimension, contextLength);
 
     return Tensor.noGrad(() => {
-      const position = Tensor.embedding(
-        this.positionEmbedding,
-        Int32Array.of(cache.length),
-        [1, 1],
-      );
+      const position = Tensor.embedding(this.positionEmbedding, Int32Array.of(cache.length), [1, 1]);
       let hidden = Tensor.embedding(this.tokenEmbedding, Int32Array.of(tokenId), [1, 1]).add(position);
 
       for (let layer = 0; layer < this.blocks.length; layer += 1) {
@@ -621,30 +674,51 @@ export class Transformer {
         const cached = reserved.layers[layer]!;
         const normalized = layerNorm(hidden, block.attentionNorm, layerNormEpsilon);
         const qkv = linear(normalized, block.qkv);
-        const query = qkv.sliceLastDim(0, dModel)
+        const query = qkv
+          .sliceLastDim(0, dModel)
           .reshape([1, 1, numHeads, headDimension])
           .permute([0, 2, 1, 3]);
-        const currentKey = qkv.sliceLastDim(dModel, dModel * 2)
+        const currentKey = qkv
+          .sliceLastDim(dModel, dModel * 2)
           .reshape([1, 1, numHeads, headDimension])
           .permute([0, 2, 3, 1]);
-        const currentValue = qkv.sliceLastDim(dModel * 2, dModel * 3)
+        const currentValue = qkv
+          .sliceLastDim(dModel * 2, dModel * 3)
           .reshape([1, 1, numHeads, headDimension])
           .permute([0, 2, 1, 3]);
         writeCurrentKV(
-          cached, currentKey.data, currentValue.data,
-          numHeads, headDimension, reserved.capacity, cache.length,
+          cached,
+          currentKey.data,
+          currentValue.data,
+          numHeads,
+          headDimension,
+          reserved.capacity,
+          cache.length,
         );
         const nextLength = cache.length + 1;
         const scoreValues = matmulRightStrided(
-          query.data, cached.key, numHeads, 1, headDimension, nextLength,
-          reserved.capacity, headDimension * reserved.capacity,
+          query.data,
+          cached.key,
+          numHeads,
+          1,
+          headDimension,
+          nextLength,
+          reserved.capacity,
+          headDimension * reserved.capacity,
         );
-        const scores = new Tensor(scoreValues, [1, numHeads, 1, nextLength])
-          .mul(1 / Math.sqrt(headDimension));
+        const scores = new Tensor(scoreValues, [1, numHeads, 1, nextLength]).mul(
+          1 / Math.sqrt(headDimension),
+        );
         const weights = scores.softmax();
         const attendedValues = matmulRightStrided(
-          weights.data, cached.value, numHeads, 1, nextLength, headDimension,
-          headDimension, reserved.capacity * headDimension,
+          weights.data,
+          cached.value,
+          numHeads,
+          1,
+          nextLength,
+          headDimension,
+          headDimension,
+          reserved.capacity * headDimension,
         );
         const attended = new Tensor(attendedValues, [1, 1, dModel]);
         hidden = hidden.add(linear(attended, block.attentionOutput));
@@ -694,66 +768,104 @@ export class Transformer {
     this.activeKVCacheUpdates.add(cache);
 
     try {
-    const position = Tensor.embedding(this.positionEmbedding, Int32Array.of(cache.length), [1, 1]).detach();
-    let hidden = Tensor.embedding(this.tokenEmbedding, Int32Array.of(tokenId), [1, 1]).detach().add(position);
+      const position = Tensor.embedding(this.positionEmbedding, Int32Array.of(cache.length), [1, 1]).detach();
+      let hidden = Tensor.embedding(this.tokenEmbedding, Int32Array.of(tokenId), [1, 1])
+        .detach()
+        .add(position);
 
-    for (let layer = 0; layer < this.blocks.length; layer += 1) {
-      const block = this.blocks[layer]!;
-      const cached = reserved.layers[layer]!;
-      const normalized = await hidden.layerNormAsync(
-        block.attentionNorm.gamma, block.attentionNorm.beta, backend, layerNormEpsilon, false,
-      );
-      const qkv = await linearAsync(normalized, block.qkv, backend, false);
-      const query = qkv.sliceLastDim(0, dModel)
-        .reshape([1, 1, numHeads, headDimension])
-        .permute([0, 2, 1, 3]);
-      const currentKey = qkv.sliceLastDim(dModel, dModel * 2)
-        .reshape([1, 1, numHeads, headDimension])
-        .permute([0, 2, 3, 1]);
-      const currentValue = qkv.sliceLastDim(dModel * 2, dModel * 3)
-        .reshape([1, 1, numHeads, headDimension])
-        .permute([0, 2, 1, 3]);
-      writeCurrentKV(
-        cached, currentKey.data, currentValue.data,
-        numHeads, headDimension, reserved.capacity, cache.length,
-      );
-      const nextLength = cache.length + 1;
-      const scoreValues = await matmulRightStridedAsync(
-        query.data, cached.key, numHeads, 1, headDimension, nextLength,
-        reserved.capacity, headDimension * reserved.capacity, backend,
-      );
-      const scores = new Tensor(scoreValues, [1, numHeads, 1, nextLength])
-        .mul(1 / Math.sqrt(headDimension));
-      const weights = await scores.softmaxAsync(backend, false);
-      const attendedValues = await matmulRightStridedAsync(
-        weights.data, cached.value, numHeads, 1, nextLength, headDimension,
-        headDimension, reserved.capacity * headDimension, backend,
-      );
-      const attended = new Tensor(attendedValues, [1, 1, dModel]);
-      hidden = hidden.add(await linearAsync(attended, block.attentionOutput, backend, false));
+      for (let layer = 0; layer < this.blocks.length; layer += 1) {
+        const block = this.blocks[layer]!;
+        const cached = reserved.layers[layer]!;
+        const normalized = await hidden.layerNormAsync(
+          block.attentionNorm.gamma,
+          block.attentionNorm.beta,
+          backend,
+          layerNormEpsilon,
+          false,
+        );
+        const qkv = await linearAsync(normalized, block.qkv, backend, false);
+        const query = qkv
+          .sliceLastDim(0, dModel)
+          .reshape([1, 1, numHeads, headDimension])
+          .permute([0, 2, 1, 3]);
+        const currentKey = qkv
+          .sliceLastDim(dModel, dModel * 2)
+          .reshape([1, 1, numHeads, headDimension])
+          .permute([0, 2, 3, 1]);
+        const currentValue = qkv
+          .sliceLastDim(dModel * 2, dModel * 3)
+          .reshape([1, 1, numHeads, headDimension])
+          .permute([0, 2, 1, 3]);
+        writeCurrentKV(
+          cached,
+          currentKey.data,
+          currentValue.data,
+          numHeads,
+          headDimension,
+          reserved.capacity,
+          cache.length,
+        );
+        const nextLength = cache.length + 1;
+        const scoreValues = await matmulRightStridedAsync(
+          query.data,
+          cached.key,
+          numHeads,
+          1,
+          headDimension,
+          nextLength,
+          reserved.capacity,
+          headDimension * reserved.capacity,
+          backend,
+        );
+        const scores = new Tensor(scoreValues, [1, numHeads, 1, nextLength]).mul(
+          1 / Math.sqrt(headDimension),
+        );
+        const weights = await scores.softmaxAsync(backend, false);
+        const attendedValues = await matmulRightStridedAsync(
+          weights.data,
+          cached.value,
+          numHeads,
+          1,
+          nextLength,
+          headDimension,
+          headDimension,
+          reserved.capacity * headDimension,
+          backend,
+        );
+        const attended = new Tensor(attendedValues, [1, 1, dModel]);
+        hidden = hidden.add(await linearAsync(attended, block.attentionOutput, backend, false));
 
-      const feedForwardInput = await hidden.layerNormAsync(
-        block.feedForwardNorm.gamma, block.feedForwardNorm.beta, backend, layerNormEpsilon, false,
-      );
-      const feedForward = await (await linearAsync(feedForwardInput, block.feedForwardIn, backend, false))
-        .geluAsync(backend, false);
-      hidden = hidden.add(await linearAsync(feedForward, block.feedForwardOut, backend, false));
-    }
-
-    const normalizedOutput = await hidden.layerNormAsync(
-      this.finalNorm.gamma, this.finalNorm.beta, backend, layerNormEpsilon, false,
-    );
-    const logits = await normalizedOutput.matmulAsync(this.tokenEmbedding.transpose(), backend, false);
-
-    if (reserved.capacity !== cache.capacity) {
-      for (let index = 0; index < reserved.layers.length; index += 1) {
-        cache.layers[index]!.key = reserved.layers[index]!.key;
-        cache.layers[index]!.value = reserved.layers[index]!.value;
+        const feedForwardInput = await hidden.layerNormAsync(
+          block.feedForwardNorm.gamma,
+          block.feedForwardNorm.beta,
+          backend,
+          layerNormEpsilon,
+          false,
+        );
+        const feedForward = await (
+          await linearAsync(feedForwardInput, block.feedForwardIn, backend, false)
+        ).geluAsync(backend, false);
+        hidden = hidden.add(await linearAsync(feedForward, block.feedForwardOut, backend, false));
       }
-      cache.capacity = reserved.capacity;
-    }
-    cache.length += 1;
-    return logits;
+
+      const normalizedOutput = await hidden.layerNormAsync(
+        this.finalNorm.gamma,
+        this.finalNorm.beta,
+        backend,
+        layerNormEpsilon,
+        false,
+      );
+      const logits = await normalizedOutput.matmulAsync(this.tokenEmbedding.transpose(), backend, false);
+
+      if (reserved.capacity !== cache.capacity) {
+        for (let index = 0; index < reserved.layers.length; index += 1) {
+          cache.layers[index]!.key = reserved.layers[index]!.key;
+          cache.layers[index]!.value = reserved.layers[index]!.value;
+        }
+        cache.capacity = reserved.capacity;
+      }
+      cache.length += 1;
+      return logits;
     } finally {
       this.activeKVCacheUpdates.delete(cache);
     }
@@ -788,9 +900,11 @@ export class Transformer {
         throw new Error(`Unknown parameter: ${entry.name}`);
       }
 
-      if (entry.shape.length !== target.shape.length
-        || entry.shape.some((dimension, index) => dimension !== target.shape[index])
-        || entry.values.length !== target.size) {
+      if (
+        entry.shape.length !== target.shape.length ||
+        entry.shape.some((dimension, index) => dimension !== target.shape[index]) ||
+        entry.values.length !== target.size
+      ) {
         throw new RangeError(`Checkpoint shape mismatch for ${entry.name}`);
       }
 

@@ -23,14 +23,28 @@ export interface AdamWBackend {
     gradients: Float32Array,
     firstMoment: Float32Array,
     secondMoment: Float32Array,
-    options: { step: number; learningRate: number; beta1?: number; beta2?: number; epsilon?: number; weightDecay?: number },
-  ): Promise<{ parameters: Float32Array; firstMoment: Float32Array; secondMoment: Float32Array }> ;
+    options: {
+      step: number;
+      learningRate: number;
+      beta1?: number;
+      beta2?: number;
+      epsilon?: number;
+      weightDecay?: number;
+    },
+  ): Promise<{ parameters: Float32Array; firstMoment: Float32Array; secondMoment: Float32Array }>;
   /** Optimized path: moments are prepared by the CPU reference and only parameters are read back. */
   adamwApply?(
     parameters: Float32Array,
     firstMoment: Float32Array,
     secondMoment: Float32Array,
-    options: { step: number; learningRate: number; beta1?: number; beta2?: number; epsilon?: number; weightDecay?: number },
+    options: {
+      step: number;
+      learningRate: number;
+      beta1?: number;
+      beta2?: number;
+      epsilon?: number;
+      weightDecay?: number;
+    },
   ): Promise<Float32Array>;
 }
 
@@ -91,8 +105,10 @@ export class AdamW {
       throw new RangeError('weightDecay must be finite and non-negative');
     }
 
-    if (this.maxGradientNorm !== undefined
-      && (!Number.isFinite(this.maxGradientNorm) || this.maxGradientNorm <= 0)) {
+    if (
+      this.maxGradientNorm !== undefined &&
+      (!Number.isFinite(this.maxGradientNorm) || this.maxGradientNorm <= 0)
+    ) {
       throw new RangeError('maxGradientNorm must be positive and finite');
     }
   }
@@ -145,9 +161,10 @@ export class AdamW {
       throw new RangeError('Global gradient norm is non-finite');
     }
 
-    const clipScale = this.maxGradientNorm === undefined || gradientNorm <= this.maxGradientNorm
-      ? 1
-      : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
+    const clipScale =
+      this.maxGradientNorm === undefined || gradientNorm <= this.maxGradientNorm
+        ? 1
+        : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
     const nextStep = this.stepCount + 1;
     const firstCorrection = 1 - this.beta1 ** nextStep;
     const secondCorrection = 1 - this.beta2 ** nextStep;
@@ -180,8 +197,10 @@ export class AdamW {
       const previousFirst = previous?.first;
       const previousSecond = previous?.second;
 
-      if (previous !== undefined
-        && (previous.first.length !== tensor.size || previous.second.length !== tensor.size)) {
+      if (
+        previous !== undefined &&
+        (previous.first.length !== tensor.size || previous.second.length !== tensor.size)
+      ) {
         throw new RangeError(`Optimizer state shape mismatch for ${name}`);
       }
 
@@ -222,9 +241,10 @@ export class AdamW {
     if (this.learningRate * this.weightDecay > 1) {
       throw new RangeError('learningRate * weightDecay must not exceed 1');
     }
-    const clipScale = this.maxGradientNorm === undefined || gradientNorm <= this.maxGradientNorm
-      ? 1
-      : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
+    const clipScale =
+      this.maxGradientNorm === undefined || gradientNorm <= this.maxGradientNorm
+        ? 1
+        : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
     return { step: this.stepCount + 1, gradientNorm, clipScale };
   }
 
@@ -299,9 +319,10 @@ export class AdamW {
       throw new RangeError('Global gradient norm is non-finite');
     }
 
-    const clipScale = this.maxGradientNorm === undefined || gradientNorm <= this.maxGradientNorm
-      ? 1
-      : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
+    const clipScale =
+      this.maxGradientNorm === undefined || gradientNorm <= this.maxGradientNorm
+        ? 1
+        : this.maxGradientNorm / (gradientNorm + Number.EPSILON);
     const nextStep = this.stepCount + 1;
     const flatParameters = new Float32Array(totalSize);
     const optimizedApply = backend.adamwApply !== undefined;
@@ -316,8 +337,10 @@ export class AdamW {
     for (const entry of active) {
       const previous = this.moments.get(entry.name);
 
-      if (previous !== undefined
-        && (previous.first.length !== entry.tensor.size || previous.second.length !== entry.tensor.size)) {
+      if (
+        previous !== undefined &&
+        (previous.first.length !== entry.tensor.size || previous.second.length !== entry.tensor.size)
+      ) {
         throw new RangeError(`Optimizer state shape mismatch for ${entry.name}`);
       }
 
@@ -362,7 +385,10 @@ export class AdamW {
 
     if (optimizedApply) {
       updatedParameters = await backend.adamwApply!(
-        flatParameters, nextFirstMoment, nextSecondMoment, options,
+        flatParameters,
+        nextFirstMoment,
+        nextSecondMoment,
+        options,
       );
     } else {
       const updated = await backend.adamw(
@@ -372,9 +398,11 @@ export class AdamW {
         flatSecondMoment!,
         options,
       );
-      if (updated.parameters.length !== totalSize
-        || updated.firstMoment.length !== totalSize
-        || updated.secondMoment.length !== totalSize) {
+      if (
+        updated.parameters.length !== totalSize ||
+        updated.firstMoment.length !== totalSize ||
+        updated.secondMoment.length !== totalSize
+      ) {
         throw new RangeError('GPU AdamW returned arrays with invalid lengths');
       }
       committedFirstMoment = updated.firstMoment;

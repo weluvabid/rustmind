@@ -64,7 +64,14 @@ test('WebGPU AdamW parameter-only path computes CPU-canonical moments and update
       parameters: Float32Array,
       firstMoment: Float32Array,
       secondMoment: Float32Array,
-      options: { step: number; learningRate: number; beta1?: number; beta2?: number; epsilon?: number; weightDecay?: number },
+      options: {
+        step: number;
+        learningRate: number;
+        beta1?: number;
+        beta2?: number;
+        epsilon?: number;
+        weightDecay?: number;
+      },
     ) {
       calls += 1;
       const beta1 = options.beta1 ?? 0.9;
@@ -74,8 +81,10 @@ test('WebGPU AdamW parameter-only path computes CPU-canonical moments and update
       return Float32Array.from(parameters, (value, index) => {
         const firstHat = firstMoment[index]! / firstCorrection;
         const secondHat = secondMoment[index]! / secondCorrection;
-        return value * (1 - options.learningRate * (options.weightDecay ?? 0.01))
-          - options.learningRate * firstHat / (Math.sqrt(secondHat) + (options.epsilon ?? 1e-8));
+        return (
+          value * (1 - options.learningRate * (options.weightDecay ?? 0.01)) -
+          (options.learningRate * firstHat) / (Math.sqrt(secondHat) + (options.epsilon ?? 1e-8))
+        );
       });
     },
   };
@@ -114,7 +123,6 @@ test('WebGPU AdamW parameter-only path does not commit moments or parameters on 
   assert.deepEqual(optimizer.getState(), before);
 });
 
-
 test('WebGPU training keeps AdamW host-resident when model parameters and gradients are host arrays', async () => {
   const config = {
     learningRate: 0.002,
@@ -148,9 +156,7 @@ test('WebGPU training keeps AdamW host-resident when model parameters and gradie
   ]) {
     actualParameter.grad = gradient.slice();
     referenceParameter.grad = gradient.slice();
-    const actualResult = await actual.stepWebGPU(
-      [{ name: 'weight', tensor: actualParameter }], backend,
-    );
+    const actualResult = await actual.stepWebGPU([{ name: 'weight', tensor: actualParameter }], backend);
     const referenceResult = reference.step([{ name: 'weight', tensor: referenceParameter }]);
 
     assert.deepEqual(actualResult, referenceResult);
@@ -169,8 +175,12 @@ test('host-resident WebGPU AdamW preserves atomic failure behavior', async () =>
   const beforeState = optimizer.getState();
   const backend = {
     optimizerStateLocation: 'host' as const,
-    async adamw() { throw new Error('unexpected backend call'); },
-    async adamwApply() { throw new Error('unexpected backend call'); },
+    async adamw() {
+      throw new Error('unexpected backend call');
+    },
+    async adamwApply() {
+      throw new Error('unexpected backend call');
+    },
   };
 
   await assert.rejects(
@@ -210,8 +220,9 @@ test('AdamW matches an independent two-step reference calculation', () => {
       second[index] = config.beta2 * second[index]! + (1 - config.beta2) * gradient * gradient;
       const firstHat = first[index]! / (1 - config.beta1 ** step);
       const secondHat = second[index]! / (1 - config.beta2 ** step);
-      expected[index] = expected[index]! * (1 - config.learningRate * config.weightDecay)
-        - config.learningRate * firstHat / (Math.sqrt(secondHat) + config.epsilon);
+      expected[index] =
+        expected[index]! * (1 - config.learningRate * config.weightDecay) -
+        (config.learningRate * firstHat) / (Math.sqrt(secondHat) + config.epsilon);
     }
   }
 
@@ -254,16 +265,19 @@ test('AdamW rejects a malformed later parameter without partially committing ear
   // Mutating the exposed gradient after construction simulates a corrupted
   // gradient buffer arriving from an upstream operation.
   second.grad[0] = Number.POSITIVE_INFINITY;
-  assert.throws(() => optimizer.step([
-    { name: 'first', tensor: first },
-    { name: 'second', tensor: second },
-  ]), /non-finite gradient/i);
+  assert.throws(
+    () =>
+      optimizer.step([
+        { name: 'first', tensor: first },
+        { name: 'second', tensor: second },
+      ]),
+    /non-finite gradient/i,
+  );
 
   assert.equal(first.data[0], originalFirst);
   assert.equal(second.data[0], originalSecond);
   assert.equal(optimizer.stepNumber, originalStep);
 });
-
 
 test('AdamW checkpoint restore produces the same subsequent update', () => {
   const config = { learningRate: 0.002, beta1: 0.85, beta2: 0.97, weightDecay: 0.03 };
@@ -283,7 +297,10 @@ test('AdamW checkpoint restore produces the same subsequent update', () => {
   resumed.step([{ name: 'weight', tensor: resumedParameter }]);
 
   assert.deepEqual([...resumedParameter.data], [...uninterruptedParameter.data]);
-  assert.deepEqual(resumed.getState().parameters[0]!.firstMoment, uninterrupted.getState().parameters[0]!.firstMoment);
+  assert.deepEqual(
+    resumed.getState().parameters[0]!.firstMoment,
+    uninterrupted.getState().parameters[0]!.firstMoment,
+  );
   assert.equal(resumed.stepNumber, uninterrupted.stepNumber);
 });
 
@@ -296,7 +313,10 @@ test('AdamW rejects invalid checkpoint moments without replacing current state',
   const invalid = optimizer.getState();
   invalid.parameters[0]!.firstMoment[0] = Number.NaN;
 
-  assert.throws(() => optimizer.loadState(invalid, [{ name: 'weight', tensor: parameter }]), /non-finite optimizer state/i);
+  assert.throws(
+    () => optimizer.loadState(invalid, [{ name: 'weight', tensor: parameter }]),
+    /non-finite optimizer state/i,
+  );
   assert.deepEqual(optimizer.getState(), before);
 });
 

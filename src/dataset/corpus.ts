@@ -115,9 +115,13 @@ export function parseEvaluationJsonl(source: string): readonly EvaluationQuestio
       }
     }
 
-    if (!Array.isArray(candidate['expected_concepts'])
-      || candidate['expected_concepts'].length === 0
-      || !candidate['expected_concepts'].every((concept) => typeof concept === 'string' && concept.trim().length > 0)) {
+    if (
+      !Array.isArray(candidate['expected_concepts']) ||
+      candidate['expected_concepts'].length === 0 ||
+      !candidate['expected_concepts'].every(
+        (concept) => typeof concept === 'string' && concept.trim().length > 0,
+      )
+    ) {
       throw new TypeError(`Evaluation line ${index + 1} requires a non-empty expected_concepts string array`);
     }
 
@@ -146,13 +150,15 @@ export function parseEvaluationJsonl(source: string): readonly EvaluationQuestio
     }
 
     ids.add(question.id);
-    questions.push(Object.freeze({
-      id: question.id,
-      topic: question.topic,
-      question: question.question,
-      expectedConcepts: Object.freeze([...question.expected_concepts]),
-      source: question.source,
-    }));
+    questions.push(
+      Object.freeze({
+        id: question.id,
+        topic: question.topic,
+        question: question.question,
+        expectedConcepts: Object.freeze([...question.expected_concepts]),
+        source: question.source,
+      }),
+    );
   }
 
   if (questions.length === 0) {

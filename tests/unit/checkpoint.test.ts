@@ -37,12 +37,13 @@ test('checkpoint restore resumes training deterministically', async () => {
     'A waker notifies the executor when a task may progress.',
   ]);
   const createModel = (seed: number) => new Transformer(config, seed);
-  const createTrainer = (model: Transformer, seed: number) => new Trainer(model, {
-    batchSize: 1,
-    sequenceLength: 4,
-    optimizer: { learningRate: 0.001, weightDecay: 0.01, maxGradientNorm: 1 },
-    seed,
-  });
+  const createTrainer = (model: Transformer, seed: number) =>
+    new Trainer(model, {
+      batchSize: 1,
+      sequenceLength: 4,
+      optimizer: { learningRate: 0.001, weightDecay: 0.01, maxGradientNorm: 1 },
+      seed,
+    });
 
   const uninterruptedModel = createModel(17);
   const uninterruptedTrainer = createTrainer(uninterruptedModel, 29);

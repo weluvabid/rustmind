@@ -41,16 +41,22 @@ test('broadcast binary operations produce correct gradients for both operands', 
 
   const left = new Tensor(leftValues, [2, 3], { requiresGrad: true });
   const right = new Tensor(rightValues, [3], { requiresGrad: true });
-  left.div(right).mul(new Tensor(weights, [2, 3])).sum().backward();
+  left
+    .div(right)
+    .mul(new Tensor(weights, [2, 3]))
+    .sum()
+    .backward();
 
-  const evaluateLeft = (candidate: number[]): number => new Tensor(candidate, [2, 3])
-    .div(new Tensor(rightValues, [3]))
-    .mul(new Tensor(weights, [2, 3]))
-    .sum().data[0]!;
-  const evaluateRight = (candidate: number[]): number => new Tensor(leftValues, [2, 3])
-    .div(new Tensor(candidate, [3]))
-    .mul(new Tensor(weights, [2, 3]))
-    .sum().data[0]!;
+  const evaluateLeft = (candidate: number[]): number =>
+    new Tensor(candidate, [2, 3])
+      .div(new Tensor(rightValues, [3]))
+      .mul(new Tensor(weights, [2, 3]))
+      .sum().data[0]!;
+  const evaluateRight = (candidate: number[]): number =>
+    new Tensor(leftValues, [2, 3])
+      .div(new Tensor(candidate, [3]))
+      .mul(new Tensor(weights, [2, 3]))
+      .sum().data[0]!;
 
   assertGradient(left.grad, leftValues, evaluateLeft);
   assertGradient(right.grad, rightValues, evaluateRight);
@@ -60,10 +66,21 @@ test('exp, log and negation gradients agree with finite differences', () => {
   const values = [0.4, 0.9, 1.7];
   const weights = [0.3, -0.6, 0.8];
   const input = new Tensor(values, [3], { requiresGrad: true });
-  input.log().exp().neg().mul(new Tensor(weights, [3])).sum().backward();
+  input
+    .log()
+    .exp()
+    .neg()
+    .mul(new Tensor(weights, [3]))
+    .sum()
+    .backward();
 
-  const evaluate = (candidate: number[]): number => new Tensor(candidate, [3])
-    .log().exp().neg().mul(new Tensor(weights, [3])).sum().data[0]!;
+  const evaluate = (candidate: number[]): number =>
+    new Tensor(candidate, [3])
+      .log()
+      .exp()
+      .neg()
+      .mul(new Tensor(weights, [3]))
+      .sum().data[0]!;
 
   assertGradient(input.grad, values, evaluate);
 });
@@ -75,13 +92,27 @@ test('exponential and logarithm gradients are independently correct', () => {
   const exponentialInput = new Tensor(exponentialValues, [3], { requiresGrad: true });
   const logarithmInput = new Tensor(logarithmValues, [3], { requiresGrad: true });
 
-  exponentialInput.exp().mul(new Tensor(weights, [3])).sum().backward();
-  logarithmInput.log().mul(new Tensor(weights, [3])).sum().backward();
+  exponentialInput
+    .exp()
+    .mul(new Tensor(weights, [3]))
+    .sum()
+    .backward();
+  logarithmInput
+    .log()
+    .mul(new Tensor(weights, [3]))
+    .sum()
+    .backward();
 
-  const evaluateExp = (candidate: number[]): number => new Tensor(candidate, [3])
-    .exp().mul(new Tensor(weights, [3])).sum().data[0]!;
-  const evaluateLog = (candidate: number[]): number => new Tensor(candidate, [3])
-    .log().mul(new Tensor(weights, [3])).sum().data[0]!;
+  const evaluateExp = (candidate: number[]): number =>
+    new Tensor(candidate, [3])
+      .exp()
+      .mul(new Tensor(weights, [3]))
+      .sum().data[0]!;
+  const evaluateLog = (candidate: number[]): number =>
+    new Tensor(candidate, [3])
+      .log()
+      .mul(new Tensor(weights, [3]))
+      .sum().data[0]!;
 
   assertGradient(exponentialInput.grad, exponentialValues, evaluateExp);
   assertGradient(logarithmInput.grad, logarithmValues, evaluateLog);
@@ -91,10 +122,15 @@ test('softmax vector-Jacobian product agrees with finite differences', () => {
   const values = [-0.8, 0.2, 1.1, 0.6];
   const weights = [0.4, -0.3, 0.9, 0.1];
   const input = new Tensor(values, [1, 4], { requiresGrad: true });
-  softmax(input).mul(new Tensor(weights, [1, 4])).sum().backward();
+  softmax(input)
+    .mul(new Tensor(weights, [1, 4]))
+    .sum()
+    .backward();
 
-  const evaluate = (candidate: number[]): number => softmax(new Tensor(candidate, [1, 4]))
-    .mul(new Tensor(weights, [1, 4])).sum().data[0]!;
+  const evaluate = (candidate: number[]): number =>
+    softmax(new Tensor(candidate, [1, 4]))
+      .mul(new Tensor(weights, [1, 4]))
+      .sum().data[0]!;
 
   assertGradient(input.grad, values, evaluate);
 });
@@ -105,10 +141,8 @@ test('cross entropy logits gradient agrees with finite differences', () => {
   const logits = new Tensor(values, [2, 3], { requiresGrad: true });
   crossEntropy(logits, targets).backward();
 
-  const evaluate = (candidate: number[]): number => crossEntropy(
-    new Tensor(candidate, [2, 3]),
-    targets,
-  ).data[0]!;
+  const evaluate = (candidate: number[]): number =>
+    crossEntropy(new Tensor(candidate, [2, 3]), targets).data[0]!;
 
   assertGradient(logits.grad, values, evaluate);
 });
@@ -122,17 +156,22 @@ test('LayerNorm gradients for scale and offset parameters agree with finite diff
   const input = new Tensor(inputValues, [2, 3]);
   const gamma = new Tensor(gammaValues, [3], { requiresGrad: true });
   const beta = new Tensor(betaValues, [3], { requiresGrad: true });
-  input.layerNorm(gamma, beta)
+  input
+    .layerNorm(gamma, beta)
     .mul(new Tensor(weights, [2, 3]))
     .sum()
     .backward();
 
-  const evaluateGamma = (candidate: number[]): number => input
-    .layerNorm(new Tensor(candidate, [3]), new Tensor(betaValues, [3]))
-    .mul(new Tensor(weights, [2, 3])).sum().data[0]!;
-  const evaluateBeta = (candidate: number[]): number => input
-    .layerNorm(new Tensor(gammaValues, [3]), new Tensor(candidate, [3]))
-    .mul(new Tensor(weights, [2, 3])).sum().data[0]!;
+  const evaluateGamma = (candidate: number[]): number =>
+    input
+      .layerNorm(new Tensor(candidate, [3]), new Tensor(betaValues, [3]))
+      .mul(new Tensor(weights, [2, 3]))
+      .sum().data[0]!;
+  const evaluateBeta = (candidate: number[]): number =>
+    input
+      .layerNorm(new Tensor(gammaValues, [3]), new Tensor(candidate, [3]))
+      .mul(new Tensor(weights, [2, 3]))
+      .sum().data[0]!;
 
   assertGradient(gamma.grad, gammaValues, evaluateGamma);
   assertGradient(beta.grad, betaValues, evaluateBeta);

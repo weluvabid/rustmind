@@ -1,43 +1,153 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark light">
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
     <title>RustMind · Browser Transformer</title>
     <style>
-      :root { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #e7e7e7; background: #101010; font-synthesis: none; }
-      * { box-sizing: border-box; }
-      body { margin: 0; padding: 32px 20px 64px; }
-      main { width: min(860px, 100%); margin: 0 auto; }
-      h1 { margin: 0; font-size: 26px; letter-spacing: -.04em; }
-      .muted { color: #999; line-height: 1.6; }
-      .panel { border: 1px solid #333; border-radius: 10px; padding: 20px; margin-top: 18px; background: #171717; }
-      .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-      .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 18px; }
-      .stat { border: 1px solid #333; border-radius: 8px; padding: 12px; min-width: 0; }
-      .stat small { display: block; color: #999; margin-bottom: 8px; }
-      .stat strong { font-size: 18px; overflow-wrap: anywhere; }
-      label { display: block; color: #aaa; font-size: 12px; margin-bottom: 8px; }
-      input, textarea, select, button { font: inherit; color: inherit; background: #202020; border: 1px solid #444; border-radius: 6px; padding: 10px 12px; }
-      input, select { min-width: 0; }
-      textarea { width: 100%; min-height: 92px; resize: vertical; line-height: 1.5; }
-      button { cursor: pointer; }
-      button:disabled { opacity: .45; cursor: not-allowed; }
-      button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px solid #ddd; outline-offset: 2px; }
-      progress { width: 100%; height: 10px; accent-color: #ddd; }
-      #status { min-height: 1.5em; color: #ccc; }
-      #status[data-state="error"] { color: #ff8c8c; }
-      #output { min-height: 180px; }
-      .split { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-      @media (max-width: 600px) { body { padding: 22px 14px 40px; } .stats { grid-template-columns: 1fr; } .split { grid-template-columns: 1fr; } }
+      :root {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: #e7e7e7;
+        background: #101010;
+        font-synthesis: none;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 32px 20px 64px;
+      }
+      main {
+        width: min(860px, 100%);
+        margin: 0 auto;
+      }
+      h1 {
+        margin: 0;
+        font-size: 26px;
+        letter-spacing: -0.04em;
+      }
+      .muted {
+        color: #999;
+        line-height: 1.6;
+      }
+      .panel {
+        border: 1px solid #333;
+        border-radius: 10px;
+        padding: 20px;
+        margin-top: 18px;
+        background: #171717;
+      }
+      .row {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px;
+        margin-top: 18px;
+      }
+      .stat {
+        border: 1px solid #333;
+        border-radius: 8px;
+        padding: 12px;
+        min-width: 0;
+      }
+      .stat small {
+        display: block;
+        color: #999;
+        margin-bottom: 8px;
+      }
+      .stat strong {
+        font-size: 18px;
+        overflow-wrap: anywhere;
+      }
+      label {
+        display: block;
+        color: #aaa;
+        font-size: 12px;
+        margin-bottom: 8px;
+      }
+      input,
+      textarea,
+      select,
+      button {
+        font: inherit;
+        color: inherit;
+        background: #202020;
+        border: 1px solid #444;
+        border-radius: 6px;
+        padding: 10px 12px;
+      }
+      input,
+      select {
+        min-width: 0;
+      }
+      textarea {
+        width: 100%;
+        min-height: 92px;
+        resize: vertical;
+        line-height: 1.5;
+      }
+      button {
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      button:focus-visible,
+      input:focus-visible,
+      textarea:focus-visible,
+      select:focus-visible {
+        outline: 2px solid #ddd;
+        outline-offset: 2px;
+      }
+      progress {
+        width: 100%;
+        height: 10px;
+        accent-color: #ddd;
+      }
+      #status {
+        min-height: 1.5em;
+        color: #ccc;
+      }
+      #status[data-state='error'] {
+        color: #ff8c8c;
+      }
+      #output {
+        min-height: 180px;
+      }
+      .split {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+      }
+      @media (max-width: 600px) {
+        body {
+          padding: 22px 14px 40px;
+        }
+        .stats {
+          grid-template-columns: 1fr;
+        }
+        .split {
+          grid-template-columns: 1fr;
+        }
+      }
     </style>
   </head>
   <body>
     <main>
       <header>
         <h1>RustMind</h1>
-        <p class="muted">A decoder-only language model trained from random initialization in your browser. Tensor engine, autograd, optimizer and WebGPU kernels are implemented in this project.</p>
+        <p class="muted">
+          A decoder-only language model trained from random initialization in your browser. Tensor engine,
+          autograd, optimizer and WebGPU kernels are implemented in this project.
+        </p>
         <p id="status" role="status" aria-live="polite">Starting worker…</p>
         <p id="training-meta" class="muted">Loading corpus metadata…</p>
       </header>
@@ -45,11 +155,17 @@
       <section class="panel" aria-labelledby="training-heading">
         <h2 id="training-heading">Training</h2>
         <div class="row">
-          <div><label for="steps">Training steps</label><input id="steps" type="number" min="1" max="10000" step="1" value="100"></div>
+          <div>
+            <label for="steps">Training steps</label
+            ><input id="steps" type="number" min="1" max="10000" step="1" value="100" />
+          </div>
           <button id="train" type="button" disabled>Train</button>
           <button id="cancel" type="button" disabled>Cancel</button>
         </div>
-        <div style="margin-top:18px"><progress id="progress" max="100" value="0"></progress><p id="progress-label" class="muted">0 / 100 steps</p></div>
+        <div style="margin-top: 18px">
+          <progress id="progress" max="100" value="0"></progress>
+          <p id="progress-label" class="muted">0 / 100 steps</p>
+        </div>
         <div class="stats">
           <div class="stat"><small>Step</small><strong id="step">0</strong></div>
           <div class="stat"><small>Training loss</small><strong id="loss">—</strong></div>
@@ -62,19 +178,31 @@
         <h2 id="generation-heading">Generation</h2>
         <label for="prompt">Prompt</label>
         <textarea id="prompt">A Future in Rust represents</textarea>
-        <div class="row" style="margin-top:12px"><button id="generate" type="button" disabled>Generate 96 tokens</button></div>
-        <label for="output" style="margin-top:16px">Model output</label>
+        <div class="row" style="margin-top: 12px">
+          <button id="generate" type="button" disabled>Generate 96 tokens</button>
+        </div>
+        <label for="output" style="margin-top: 16px">Model output</label>
         <textarea id="output" readonly aria-label="Generated model output"></textarea>
       </section>
 
       <section class="panel" aria-labelledby="evaluation-heading">
         <h2 id="evaluation-heading">Held-out evaluation</h2>
-        <p class="muted">Greedy generation against all 34 held-out questions. Scoring reports macro question coverage and micro concept coverage using normalized expected-concept phrase matching.</p>
-        <div class="row"><button id="evaluate" type="button" disabled>Evaluate test set</button><span id="evaluation-progress-label" class="muted">Not evaluated</span></div>
-        <progress id="evaluation-progress" max="34" value="0" style="margin-top:14px"></progress>
+        <p class="muted">
+          Greedy generation against all 34 held-out questions. Scoring reports macro question coverage and
+          micro concept coverage using normalized expected-concept phrase matching.
+        </p>
+        <div class="row">
+          <button id="evaluate" type="button" disabled>Evaluate test set</button
+          ><span id="evaluation-progress-label" class="muted">Not evaluated</span>
+        </div>
+        <progress id="evaluation-progress" max="34" value="0" style="margin-top: 14px"></progress>
         <div class="stats">
-          <div class="stat"><small>Macro question coverage</small><strong id="evaluation-macro">—</strong></div>
-          <div class="stat"><small>Micro concept coverage</small><strong id="evaluation-micro">—</strong></div>
+          <div class="stat">
+            <small>Macro question coverage</small><strong id="evaluation-macro">—</strong>
+          </div>
+          <div class="stat">
+            <small>Micro concept coverage</small><strong id="evaluation-micro">—</strong>
+          </div>
           <div class="stat"><small>Matched concepts</small><strong id="evaluation-matched">—</strong></div>
         </div>
         <ul id="evaluation-results" class="muted"></ul>
@@ -83,18 +211,33 @@
       <section class="panel" aria-labelledby="checkpoint-heading">
         <h2 id="checkpoint-heading">Checkpoints</h2>
         <div class="split">
-          <div><label for="checkpoint-id">Checkpoint name</label><input id="checkpoint-id" value="rustmind-demo" maxlength="80"></div>
-          <div><label for="checkpoints">Saved checkpoints</label><select id="checkpoints" aria-label="Saved checkpoints"><option value="">No checkpoints loaded</option></select></div>
+          <div>
+            <label for="checkpoint-id">Checkpoint name</label
+            ><input id="checkpoint-id" value="rustmind-demo" maxlength="80" />
+          </div>
+          <div>
+            <label for="checkpoints">Saved checkpoints</label
+            ><select id="checkpoints" aria-label="Saved checkpoints">
+              <option value="">No checkpoints loaded</option>
+            </select>
+          </div>
         </div>
-        <div class="row" style="margin-top:12px">
+        <div class="row" style="margin-top: 12px">
           <button id="save-checkpoint" type="button" disabled>Save current state</button>
           <button id="refresh-checkpoints" type="button" disabled>Refresh</button>
           <button id="load-checkpoint" type="button" disabled>Restore selected</button>
           <button id="export-checkpoint" type="button" disabled>Export selected</button>
         </div>
-        <p class="muted">Checkpoints include model weights, optimizer moments, step count and random-generator state. They are stored locally in IndexedDB. Select a saved checkpoint and export it to download a portable .rmckpt file.</p>
+        <p class="muted">
+          Checkpoints include model weights, optimizer moments, step count and random-generator state. They
+          are stored locally in IndexedDB. Select a saved checkpoint and export it to download a portable
+          .rmckpt file.
+        </p>
       </section>
-      <p class="muted">Runs entirely on-device. No model API or hosted inference service is used. A WebGPU-capable browser and localhost or HTTPS are required.</p>
+      <p class="muted">
+        Runs entirely on-device. No model API or hosted inference service is used. A WebGPU-capable browser
+        and localhost or HTTPS are required.
+      </p>
     </main>
     <script type="module" src="../dist/examples/browser-demo.js"></script>
   </body>

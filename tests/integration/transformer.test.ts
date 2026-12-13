@@ -7,11 +7,9 @@ import { Trainer } from '../../src/training/trainer.js';
 import { Generator } from '../../src/inference/generator.js';
 import { encodeCheckpoint, decodeCheckpoint, restoreCheckpoint } from '../../src/persistence/checkpoint.js';
 
-
 const cpuAsyncBackend: AsyncMathBackend = {
   async matmul(left, right, rows, inner, columns) {
-    return new Tensor(left, [rows, inner])
-      .matmul(new Tensor(right, [inner, columns])).data;
+    return new Tensor(left, [rows, inner]).matmul(new Tensor(right, [inner, columns])).data;
   },
   async batchedMatmul(left, right, batchCount, rows, inner, columns) {
     const output = new Float32Array(batchCount * rows * columns);
@@ -19,14 +17,23 @@ const cpuAsyncBackend: AsyncMathBackend = {
     const rightSize = inner * columns;
     const outputSize = rows * columns;
     for (let batch = 0; batch < batchCount; batch += 1) {
-      const result = new Tensor(left.subarray(batch * leftSize, (batch + 1) * leftSize), [rows, inner])
-        .matmul(new Tensor(right.subarray(batch * rightSize, (batch + 1) * rightSize), [inner, columns]));
+      const result = new Tensor(left.subarray(batch * leftSize, (batch + 1) * leftSize), [
+        rows,
+        inner,
+      ]).matmul(new Tensor(right.subarray(batch * rightSize, (batch + 1) * rightSize), [inner, columns]));
       output.set(result.data, batch * outputSize);
     }
     return output;
   },
   async batchedMatmulRightStrided(
-    left, right, batchCount, rows, inner, columns, rightRowStride, rightBatchStride,
+    left,
+    right,
+    batchCount,
+    rows,
+    inner,
+    columns,
+    rightRowStride,
+    rightBatchStride,
   ) {
     const output = new Float32Array(batchCount * rows * columns);
     for (let batch = 0; batch < batchCount; batch += 1) {
@@ -34,8 +41,9 @@ const cpuAsyncBackend: AsyncMathBackend = {
         for (let column = 0; column < columns; column += 1) {
           let sum = 0;
           for (let index = 0; index < inner; index += 1) {
-            sum += left[(batch * rows + row) * inner + index]!
-              * right[batch * rightBatchStride + index * rightRowStride + column]!;
+            sum +=
+              left[(batch * rows + row) * inner + index]! *
+              right[batch * rightBatchStride + index * rightRowStride + column]!;
           }
           output[(batch * rows + row) * columns + column] = sum;
         }
@@ -77,10 +85,12 @@ test('causal attention prevents future tokens from changing earlier logits', () 
 
   for (let token = 0; token < 2; token += 1) {
     for (let vocabulary = 0; vocabulary < vocabularySize; vocabulary += 1) {
-      assert.ok(Math.abs(
-        first.data[token * vocabularySize + vocabulary]!
-          - second.data[token * vocabularySize + vocabulary]!,
-      ) < 1e-5);
+      assert.ok(
+        Math.abs(
+          first.data[token * vocabularySize + vocabulary]! -
+            second.data[token * vocabularySize + vocabulary]!,
+        ) < 1e-5,
+      );
     }
   }
 });
@@ -119,10 +129,7 @@ test('tiny Transformer trains, generates and restores a checkpoint', async () =>
   restoreCheckpoint(decoded, restoredModel, restoredTrainer);
 
   assert.equal(restoredTrainer.getState().step, trainer.getState().step);
-  assert.deepEqual(
-    [...restoredModel.parameters[0]!.tensor.data],
-    [...model.parameters[0]!.tensor.data],
-  );
+  assert.deepEqual([...restoredModel.parameters[0]!.tensor.data], [...model.parameters[0]!.tensor.data]);
 
   const generator = new Generator(restoredModel);
   const generated = generator.generate('A Future', {
@@ -196,10 +203,7 @@ test('Transformer parameter gradients agree with finite differences across the m
 
   for (const parameter of model.parameters) {
     assert.ok(parameter.tensor.grad, `Missing gradient for ${parameter.name}`);
-    assert.ok(
-      [...parameter.tensor.grad].every(Number.isFinite),
-      `Non-finite gradient in ${parameter.name}`,
-    );
+    assert.ok([...parameter.tensor.grad].every(Number.isFinite), `Non-finite gradient in ${parameter.name}`);
   }
 
   const checks = [
@@ -235,9 +239,7 @@ test('Transformer parameter gradients agree with finite differences across the m
 
 test('fixed-batch training overfits a tiny sample and lowers measured loss', () => {
   const model = new Transformer(tinyConfig, 7);
-  const dataset = new TokenDataset([
-    'Rust futures use Future, Poll, Context and Waker.',
-  ]);
+  const dataset = new TokenDataset(['Rust futures use Future, Poll, Context and Waker.']);
   const trainer = new Trainer(model, {
     batchSize: 1,
     sequenceLength: 8,
@@ -245,14 +247,15 @@ test('fixed-batch training overfits a tiny sample and lowers measured loss', () 
     seed: 11,
   });
   const batch = dataset.sampleBatch(1, 8, trainer.random);
-  const evaluateFixedBatch = (): number => crossEntropy(
-    model.forward(batch.inputs, {
-      batchSize: batch.batchSize,
-      sequenceLength: batch.sequenceLength,
-      trackGradients: false,
-    }),
-    batch.targets,
-  ).data[0]!;
+  const evaluateFixedBatch = (): number =>
+    crossEntropy(
+      model.forward(batch.inputs, {
+        batchSize: batch.batchSize,
+        sequenceLength: batch.sequenceLength,
+        trackGradients: false,
+      }),
+      batch.targets,
+    ).data[0]!;
   const initialLoss = evaluateFixedBatch();
 
   for (let step = 0; step < 50; step += 1) {
@@ -293,10 +296,7 @@ test('checkpoint resume reproduces uninterrupted training exactly', async () => 
   });
   restoreCheckpoint(checkpoint, resumedModel, resumedTrainer);
 
-  await Promise.all([
-    uninterruptedTrainer.train(dataset, 5),
-    resumedTrainer.train(dataset, 5),
-  ]);
+  await Promise.all([uninterruptedTrainer.train(dataset, 5), resumedTrainer.train(dataset, 5)]);
 
   assert.equal(resumedTrainer.getState().step, uninterruptedTrainer.getState().step);
   assert.deepEqual(resumedTrainer.getState(), uninterruptedTrainer.getState());
@@ -309,7 +309,6 @@ test('checkpoint resume reproduces uninterrupted training exactly', async () => 
     );
   }
 });
-
 
 test('incremental KV cache logits match full-context reference at every position', () => {
   const model = new Transformer({ ...tinyConfig, contextLength: 8 }, 2026);
@@ -329,12 +328,13 @@ test('incremental KV cache logits match full-context reference at every position
 
     assert.equal(cache.length, position + 1);
     assert.ok(cache.capacity >= cache.length);
-    assert.equal(cache.layers[0]!.key.length, tinyConfig.numHeads * (tinyConfig.dModel / tinyConfig.numHeads) * cache.capacity);
+    assert.equal(
+      cache.layers[0]!.key.length,
+      tinyConfig.numHeads * (tinyConfig.dModel / tinyConfig.numHeads) * cache.capacity,
+    );
     assert.equal(cache.layers[0]!.value.length, cache.layers[0]!.key.length);
     for (let vocabulary = 0; vocabulary < vocabularySize; vocabulary += 1) {
-      const difference = Math.abs(
-        cachedLogits.data[vocabulary]! - reference.data[offset + vocabulary]!,
-      );
+      const difference = Math.abs(cachedLogits.data[vocabulary]! - reference.data[offset + vocabulary]!);
       assert.ok(
         difference <= 2e-5,
         `position=${position}, vocabulary=${vocabulary}, difference=${difference}`,
@@ -355,7 +355,7 @@ test('KV cache grows geometrically without repacking on every token', () => {
     const token = position === 0 ? 256 : 65 + (position % 26);
     const cachedLogits = model.forwardTokenWithCache(token, cache);
     const prefix = Int32Array.from(
-      Array.from({ length: position + 1 }, (_, index) => index === 0 ? 256 : 65 + (index % 26)),
+      Array.from({ length: position + 1 }, (_, index) => (index === 0 ? 256 : 65 + (index % 26))),
     );
     const reference = model.forward(prefix, {
       batchSize: 1,
@@ -366,7 +366,9 @@ test('KV cache grows geometrically without repacking on every token', () => {
 
     assert.equal(cache.length, position + 1);
     assert.ok(cache.capacity >= cache.length);
-    assert.ok(cache.capacity === 8 || cache.capacity === 16 || cache.capacity === 32 || cache.capacity === 64);
+    assert.ok(
+      cache.capacity === 8 || cache.capacity === 16 || cache.capacity === 32 || cache.capacity === 64,
+    );
     for (let index = 0; index < config.vocabSize; index += 1) {
       assert.ok(Math.abs(cachedLogits.data[index]! - reference.data[offset + index]!) < 2e-5);
     }
@@ -390,32 +392,29 @@ test('batched async KV prefill matches full-context logits and seeds incremental
   assert.deepEqual(prefetched.shape, [1, 1, vocabularySize]);
   assert.equal(cache.length, prompt.length);
   for (let index = 0; index < vocabularySize; index += 1) {
-    assert.ok(Math.abs(
-      prefetched.data[index]! - reference.data[finalOffset + index]!,
-    ) <= 2e-5);
+    assert.ok(Math.abs(prefetched.data[index]! - reference.data[finalOffset + index]!) <= 2e-5);
   }
 
   const nextToken = 97;
   const incremental = await model.forwardTokenWithCacheAsync(nextToken, cache, cpuAsyncBackend);
   const extended = Int32Array.from([...prompt, nextToken]);
-  const full = await model.forwardAsync(extended, {
-    batchSize: 1,
-    sequenceLength: extended.length,
-    trackGradients: false,
-  }, cpuAsyncBackend);
+  const full = await model.forwardAsync(
+    extended,
+    {
+      batchSize: 1,
+      sequenceLength: extended.length,
+      trackGradients: false,
+    },
+    cpuAsyncBackend,
+  );
   const offset = (extended.length - 1) * vocabularySize;
 
   assert.equal(cache.length, extended.length);
   for (let index = 0; index < vocabularySize; index += 1) {
-    assert.ok(Math.abs(
-      incremental.data[index]! - full.data[offset + index]!,
-    ) <= 2e-5);
+    assert.ok(Math.abs(incremental.data[index]! - full.data[offset + index]!) <= 2e-5);
   }
 
-  await assert.rejects(
-    model.prefillKVCacheAsync(prompt, cache, cpuAsyncBackend),
-    /requires an empty cache/,
-  );
+  await assert.rejects(model.prefillKVCacheAsync(prompt, cache, cpuAsyncBackend), /requires an empty cache/);
 
   const failedCache = model.createKVCache();
   const failingBackend: AsyncMathBackend = {
@@ -436,18 +435,22 @@ test('async KV cache preserves strided storage while growing across capacity bou
   const config = { ...tinyConfig, contextLength: 32 };
   const model = new Transformer(config, 20261131);
   const tokens = Int32Array.from(
-    Array.from({ length: 20 }, (_, index) => index === 0 ? 256 : 65 + (index % 26)),
+    Array.from({ length: 20 }, (_, index) => (index === 0 ? 256 : 65 + (index % 26))),
   );
   const cache = model.createKVCache();
   let cached = await model.prefillKVCacheAsync(tokens.slice(0, 6), cache, cpuAsyncBackend);
 
   for (let length = 7; length <= tokens.length; length += 1) {
     cached = await model.forwardTokenWithCacheAsync(tokens[length - 1]!, cache, cpuAsyncBackend);
-    const full = await model.forwardAsync(tokens.slice(0, length), {
-      batchSize: 1,
-      sequenceLength: length,
-      trackGradients: false,
-    }, cpuAsyncBackend);
+    const full = await model.forwardAsync(
+      tokens.slice(0, length),
+      {
+        batchSize: 1,
+        sequenceLength: length,
+        trackGradients: false,
+      },
+      cpuAsyncBackend,
+    );
     const offset = (length - 1) * config.vocabSize;
     assert.equal(cache.length, length);
     assert.equal(cache.capacity, length <= 8 ? 8 : length <= 16 ? 16 : 32);

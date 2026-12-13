@@ -11,15 +11,25 @@ export interface StoredCheckpoint {
 function requestResult<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     request.addEventListener('success', () => resolve(request.result), { once: true });
-    request.addEventListener('error', () => reject(request.error ?? new Error('IndexedDB request failed')), { once: true });
+    request.addEventListener('error', () => reject(request.error ?? new Error('IndexedDB request failed')), {
+      once: true,
+    });
   });
 }
 
 function transactionDone(transaction: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     transaction.addEventListener('complete', () => resolve(), { once: true });
-    transaction.addEventListener('abort', () => reject(transaction.error ?? new Error('IndexedDB transaction aborted')), { once: true });
-    transaction.addEventListener('error', () => reject(transaction.error ?? new Error('IndexedDB transaction failed')), { once: true });
+    transaction.addEventListener(
+      'abort',
+      () => reject(transaction.error ?? new Error('IndexedDB transaction aborted')),
+      { once: true },
+    );
+    transaction.addEventListener(
+      'error',
+      () => reject(transaction.error ?? new Error('IndexedDB transaction failed')),
+      { once: true },
+    );
   });
 }
 
@@ -103,34 +113,46 @@ export class CheckpointStore {
           database.createObjectStore(STORE_NAME, { keyPath: 'id' });
         }
       });
-      request.addEventListener('success', () => {
-        if (settled) {
-          request.result.close();
-          return;
-        }
-
-        settled = true;
-        request.result.addEventListener('versionchange', () => {
-          request.result.close();
-
-          if (this.databasePromise === opening) {
-            this.databasePromise = undefined;
+      request.addEventListener(
+        'success',
+        () => {
+          if (settled) {
+            request.result.close();
+            return;
           }
-        });
-        resolve(request.result);
-      }, { once: true });
-      request.addEventListener('error', () => {
-        if (!settled) {
+
           settled = true;
-          reject(request.error ?? new Error('Unable to open IndexedDB'));
-        }
-      }, { once: true });
-      request.addEventListener('blocked', () => {
-        if (!settled) {
-          settled = true;
-          reject(new Error('IndexedDB upgrade is blocked by another tab'));
-        }
-      }, { once: true });
+          request.result.addEventListener('versionchange', () => {
+            request.result.close();
+
+            if (this.databasePromise === opening) {
+              this.databasePromise = undefined;
+            }
+          });
+          resolve(request.result);
+        },
+        { once: true },
+      );
+      request.addEventListener(
+        'error',
+        () => {
+          if (!settled) {
+            settled = true;
+            reject(request.error ?? new Error('Unable to open IndexedDB'));
+          }
+        },
+        { once: true },
+      );
+      request.addEventListener(
+        'blocked',
+        () => {
+          if (!settled) {
+            settled = true;
+            reject(new Error('IndexedDB upgrade is blocked by another tab'));
+          }
+        },
+        { once: true },
+      );
     });
 
     this.databasePromise = opening;

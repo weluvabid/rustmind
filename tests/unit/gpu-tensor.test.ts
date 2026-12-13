@@ -18,7 +18,9 @@ test('GPU tensor validates shape and backend ownership', () => {
 test('GPU tensor cannot be disposed while a command batch retains it', async () => {
   let releases = 0;
   const owner = {};
-  const tensor = new GpuTensor(fakeBuffer(16), [4], owner, async () => { releases += 1; });
+  const tensor = new GpuTensor(fakeBuffer(16), [4], owner, async () => {
+    releases += 1;
+  });
 
   tensor.retainForBatch(owner);
   await assert.rejects(tensor.dispose(), /uncommitted command batch/);

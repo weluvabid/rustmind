@@ -9,7 +9,8 @@ import { Generator } from '../src/inference/generator.js';
 import { decodeCheckpoint, restoreCheckpoint } from '../src/persistence/checkpoint.js';
 
 const inputPath = process.argv[2];
-if (inputPath === undefined) throw new Error('Usage: pnpm diagnose:checkpoint -- <checkpoint.rmckpt> [report.json]');
+if (inputPath === undefined)
+  throw new Error('Usage: pnpm diagnose:checkpoint -- <checkpoint.rmckpt> [report.json]');
 const started = performance.now();
 const bytes = new Uint8Array(await readFile(resolve(inputPath)));
 const checkpoint = decodeCheckpoint(bytes);
@@ -41,28 +42,57 @@ const generation = prompts.map((prompt) => {
   };
 });
 const trainingDocuments = parseCorpusJsonl(await readFile(resolve('corpus/train/foundations.jsonl'), 'utf8'));
-const validationDocuments = parseCorpusJsonl(await readFile(resolve('corpus/validation/core-concepts.jsonl'), 'utf8'));
-const training = new TokenDataset(trainingDocuments.map((document) => `${document.title}\n\n${document.content}`));
-const validation = new TokenDataset(validationDocuments.map((document) => `${document.title}\n\n${document.content}`));
+const validationDocuments = parseCorpusJsonl(
+  await readFile(resolve('corpus/validation/core-concepts.jsonl'), 'utf8'),
+);
+const training = new TokenDataset(
+  trainingDocuments.map((document) => `${document.title}\n\n${document.content}`),
+);
+const validation = new TokenDataset(
+  validationDocuments.map((document) => `${document.title}\n\n${document.content}`),
+);
 const trainingMetrics = trainer.evaluate(training, 16);
 const validationMetrics = trainer.evaluate(validation, 16);
 const parameters = model.getParameterState().map((parameter) => {
-  let min = Infinity; let max = -Infinity; let sum = 0; let squared = 0; let nonFinite = 0;
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  let squared = 0;
+  let nonFinite = 0;
   for (const value of parameter.values) {
-    if (!Number.isFinite(value)) { nonFinite += 1; continue; }
-    min = Math.min(min, value); max = Math.max(max, value); sum += value; squared += value * value;
+    if (!Number.isFinite(value)) {
+      nonFinite += 1;
+      continue;
+    }
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+    sum += value;
+    squared += value * value;
   }
   const count = parameter.values.length - nonFinite;
-  return { name: parameter.name, shape: parameter.shape, count: parameter.values.length, nonFinite, min, max, mean: count ? sum / count : null, rms: count ? Math.sqrt(squared / count) : null };
+  return {
+    name: parameter.name,
+    shape: parameter.shape,
+    count: parameter.values.length,
+    nonFinite,
+    min,
+    max,
+    mean: count ? sum / count : null,
+    rms: count ? Math.sqrt(squared / count) : null,
+  };
 });
 const report = {
   schemaVersion: 1,
   generatedAt: new Date().toISOString(),
   source: basename(inputPath),
   checkpoint: {
-    byteLength: bytes.byteLength, createdAt: checkpoint.createdAt, format: 1,
-    step: checkpoint.trainer.step, optimizerStep: checkpoint.optimizer.step,
-    config: checkpoint.config, batchSize: checkpoint.trainer.batchSize,
+    byteLength: bytes.byteLength,
+    createdAt: checkpoint.createdAt,
+    format: 1,
+    step: checkpoint.trainer.step,
+    optimizerStep: checkpoint.optimizer.step,
+    config: checkpoint.config,
+    batchSize: checkpoint.trainer.batchSize,
     sequenceLength: checkpoint.trainer.sequenceLength,
     optimizer: checkpoint.optimizer.config,
     parameterTensors: checkpoint.parameters.length,
@@ -70,7 +100,12 @@ const report = {
     optimizerParameterTensors: checkpoint.optimizer.parameters.length,
     tokenizer: { kind: 'byte-level UTF-8', vocabSize: checkpoint.config.vocabSize },
   },
-  corpus: { trainingDocuments: trainingDocuments.length, validationDocuments: validationDocuments.length, trainingTokens: training.textTokenCount, validationTokens: validation.textTokenCount },
+  corpus: {
+    trainingDocuments: trainingDocuments.length,
+    validationDocuments: validationDocuments.length,
+    trainingTokens: training.textTokenCount,
+    validationTokens: validation.textTokenCount,
+  },
   metrics: { training: trainingMetrics, validation: validationMetrics },
   generation,
   parameters,
@@ -78,4 +113,6 @@ const report = {
 };
 const outputPath = resolve(process.argv[3] ?? 'experiments/results/checkpoint-diagnostics.json');
 await writeFile(outputPath, `${JSON.stringify(report, null, 2)}\n`);
-process.stdout.write(`${JSON.stringify({ status: 'passed', step: report.checkpoint.step, parameterCount: report.checkpoint.parameterCount, trainingLoss: trainingMetrics.loss, validationLoss: validationMetrics.loss, generation: generation.map(({ prompt, text, replacementCharacters, controlCharacters }) => ({ prompt, text, replacementCharacters, controlCharacters })), outputPath, durationMilliseconds: report.durationMilliseconds }, null, 2)}\n`);
+process.stdout.write(
+  `${JSON.stringify({ status: 'passed', step: report.checkpoint.step, parameterCount: report.checkpoint.parameterCount, trainingLoss: trainingMetrics.loss, validationLoss: validationMetrics.loss, generation: generation.map(({ prompt, text, replacementCharacters, controlCharacters }) => ({ prompt, text, replacementCharacters, controlCharacters })), outputPath, durationMilliseconds: report.durationMilliseconds }, null, 2)}\n`,
+);

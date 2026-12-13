@@ -83,18 +83,23 @@ function percentile(values: readonly number[], quantile: number): number {
   return sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * quantile))]!;
 }
 
-function summarizeOperations(samples: OperationSamples): Readonly<Record<BackendOperation, OperationProfile>> {
+function summarizeOperations(
+  samples: OperationSamples,
+): Readonly<Record<BackendOperation, OperationProfile>> {
   return Object.fromEntries(
     (Object.keys(samples) as BackendOperation[]).map((operation) => {
       const values = samples[operation];
       const totalMilliseconds = values.reduce((sum, value) => sum + value, 0);
-      return [operation, {
-        calls: values.length,
-        totalMilliseconds,
-        meanMilliseconds: values.length === 0 ? 0 : totalMilliseconds / values.length,
-        medianMilliseconds: percentile(values, 0.5),
-        p95Milliseconds: percentile(values, 0.95),
-      }];
+      return [
+        operation,
+        {
+          calls: values.length,
+          totalMilliseconds,
+          meanMilliseconds: values.length === 0 ? 0 : totalMilliseconds / values.length,
+          medianMilliseconds: percentile(values, 0.5),
+          p95Milliseconds: percentile(values, 0.95),
+        },
+      ];
     }),
   ) as Record<BackendOperation, OperationProfile>;
 }
@@ -130,9 +135,9 @@ class ProfilingBackend implements AsyncMathBackend {
     inner: number,
     columns: number,
   ): Promise<Float32Array> {
-    return this.measure('batchedMatmul', () => this.backend.batchedMatmul(
-      left, right, batchCount, rows, inner, columns,
-    ));
+    return this.measure('batchedMatmul', () =>
+      this.backend.batchedMatmul(left, right, batchCount, rows, inner, columns),
+    );
   }
 
   async softmax(input: Float32Array, rows: number, width: number): Promise<Float32Array> {
@@ -151,9 +156,7 @@ class ProfilingBackend implements AsyncMathBackend {
     width: number,
     epsilon?: number,
   ): Promise<Float32Array> {
-    return this.measure('layerNorm', () => this.backend.layerNorm(
-      input, gamma, beta, rows, width, epsilon,
-    ));
+    return this.measure('layerNorm', () => this.backend.layerNorm(input, gamma, beta, rows, width, epsilon));
   }
 
   private createSamples(): OperationSamples {
@@ -177,9 +180,11 @@ class ProfilingBackend implements AsyncMathBackend {
 }
 
 function adapterDescription(adapter: GPUAdapter): WebGPUInferenceBenchmarkReport['adapter'] {
-  const info = (adapter as GPUAdapter & {
-    readonly info?: { vendor?: string; architecture?: string; device?: string; description?: string };
-  }).info;
+  const info = (
+    adapter as GPUAdapter & {
+      readonly info?: { vendor?: string; architecture?: string; device?: string; description?: string };
+    }
+  ).info;
   return {
     vendor: info?.vendor || 'not exposed',
     architecture: info?.architecture || 'not exposed',
@@ -215,7 +220,6 @@ async function measureScenario(
   };
 }
 
-
 async function measurePairedGeneration(
   generator: Generator,
   backend: AsyncMathBackend,
@@ -241,8 +245,10 @@ async function measurePairedGeneration(
     return result;
   };
   const assertSameTokens = (reference: GenerationResult, cached: GenerationResult): void => {
-    if (reference.tokenIds.length !== cached.tokenIds.length
-      || reference.tokenIds.some((token, index) => token !== cached.tokenIds[index])) {
+    if (
+      reference.tokenIds.length !== cached.tokenIds.length ||
+      reference.tokenIds.some((token, index) => token !== cached.tokenIds[index])
+    ) {
       throw new Error('Cached WebGPU generation diverged from reference during paired profiling');
     }
   };

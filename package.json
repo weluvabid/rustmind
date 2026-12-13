@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "pnpm build && node ./scripts/test.mjs",
     "benchmark": "tsx benchmarks/run.ts",
-    "check": "pnpm typecheck && pnpm test && pnpm corpus:audit",
+    "check": "pnpm format:check && pnpm typecheck && pnpm test && pnpm corpus:audit",
     "prepare": "sh ./scripts/install-hooks.sh",
     "precommit": "pnpm check",
     "corpus:audit": "tsx scripts/audit-corpus.ts",
@@ -22,7 +22,9 @@
     "demo:serve": "node scripts/serve-demo.mjs",
     "release:check": "pnpm check && pnpm pack --dry-run",
     "diagnose": "tsx scripts/diagnose.ts",
-    "diagnose:checkpoint": "tsx scripts/diagnose-checkpoint.ts"
+    "diagnose:checkpoint": "tsx scripts/diagnose-checkpoint.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
   },
   "dependencies": {
     "@webgpu/types": "0.1.64"
@@ -31,7 +33,8 @@
     "@types/node": "22.15.30",
     "ml-matrix": "6.12.1",
     "tsx": "4.19.4",
-    "typescript": "5.8.3"
+    "typescript": "5.8.3",
+    "prettier": "3.6.2"
   },
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",

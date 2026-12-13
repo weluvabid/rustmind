@@ -32,14 +32,22 @@ function canonicalSource(source: string): string {
 }
 
 function normalizeContent(value: string): string {
-  return value.normalize('NFKC').toLocaleLowerCase('en-US')
+  return value
+    .normalize('NFKC')
+    .toLocaleLowerCase('en-US')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
     .replace(/\s+/gu, ' ');
 }
 
 function summarize(
-  records: readonly { readonly topic: string; readonly source: string; readonly title?: string; readonly content?: string; readonly question?: string }[],
+  records: readonly {
+    readonly topic: string;
+    readonly source: string;
+    readonly title?: string;
+    readonly content?: string;
+    readonly question?: string;
+  }[],
 ): CorpusSplitSummary {
   const topics: Record<string, number> = Object.create(null) as Record<string, number>;
   const sources = new Set<string>();
@@ -57,7 +65,9 @@ function summarize(
     records: records.length,
     uniqueSources: sources.size,
     utf8Bytes,
-    topics: Object.freeze(Object.fromEntries(Object.entries(topics).sort(([left], [right]) => left.localeCompare(right)))),
+    topics: Object.freeze(
+      Object.fromEntries(Object.entries(topics).sort(([left], [right]) => left.localeCompare(right))),
+    ),
   });
 }
 
@@ -87,7 +97,9 @@ export function auditCorpusSplits(
   const trainingSources = sourcesOf(training);
   const validationSources = sourcesOf(validation);
   const testSources = sourcesOf(test);
-  const trainingContent = new Set(training.map((record) => normalizeContent(`${record.title}\n${record.content}`)));
+  const trainingContent = new Set(
+    training.map((record) => normalizeContent(`${record.title}\n${record.content}`)),
+  );
   const duplicateContent = new Set(
     validation
       .map((record) => normalizeContent(`${record.title}\n${record.content}`))
@@ -116,7 +128,9 @@ export function auditCorpusSplits(
     issues.push(`Validation/test source overlap: ${overlaps.validationTestSources.join(', ')}`);
   }
   if (overlaps.duplicateTrainingValidationContent.length > 0) {
-    issues.push(`Duplicate normalized documents across training/validation: ${overlaps.duplicateTrainingValidationContent.length}`);
+    issues.push(
+      `Duplicate normalized documents across training/validation: ${overlaps.duplicateTrainingValidationContent.length}`,
+    );
   }
   if (training.length === 0 || validation.length === 0 || test.length === 0) {
     issues.push('Training, validation and test splits must all contain records');

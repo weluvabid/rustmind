@@ -252,7 +252,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-
 export const ADD_SHADER = /* wgsl */ `
 struct Dimensions { length: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
 @group(0) @binding(0) var<storage, read> left: array<f32>;
@@ -323,7 +322,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   value_cache[value_offset] = qkv[2u * dims.d_model + index];
 }
 `;
-
 
 export const EMBEDDING_SHADER = /* wgsl */ `
 struct Dimensions {
@@ -711,7 +709,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   beta_gradient[column] = beta_sum;
 }
 `;
-
 
 export const BIAS_ADD_BACKWARD_SHADER = /* wgsl */ `
 struct Dimensions { rows: u32, width: u32, _pad0: u32, _pad1: u32 };

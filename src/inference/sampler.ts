@@ -5,11 +5,7 @@ export interface SamplingOptions {
   readonly topK?: number;
 }
 
-export function sampleNextToken(
-  logits: Float32Array,
-  random: Random,
-  options: SamplingOptions = {},
-): number {
+export function sampleNextToken(logits: Float32Array, random: Random, options: SamplingOptions = {}): number {
   if (logits.length === 0) {
     throw new RangeError('Cannot sample from an empty logits vector');
   }

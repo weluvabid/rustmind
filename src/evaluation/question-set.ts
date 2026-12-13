@@ -69,13 +69,15 @@ export function evaluateQuestionSet(
     }
 
     const result = evaluateConceptCoverage(answer, question.expectedConcepts);
-    perQuestion.push(Object.freeze({
-      id: question.id,
-      topic: question.topic,
-      score: result.score,
-      matched: result.matched,
-      missing: result.missing,
-    }));
+    perQuestion.push(
+      Object.freeze({
+        id: question.id,
+        topic: question.topic,
+        score: result.score,
+        matched: result.matched,
+        missing: result.missing,
+      }),
+    );
     macroScore += result.score;
     matchedConcepts += result.matched.length;
     expectedConcepts += question.expectedConcepts.length;

@@ -10,7 +10,7 @@ async function collect(directory) {
     const path = resolve(directory, entry.name);
 
     if (entry.isDirectory()) {
-      files.push(...await collect(path));
+      files.push(...(await collect(path)));
     } else if (entry.isFile() && entry.name.endsWith('.test.js')) {
       files.push(path);
     }

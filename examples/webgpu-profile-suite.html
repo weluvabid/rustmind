@@ -1,168 +1,217 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>RustMind complete WebGPU profiling suite</title>
-  <style>
-    :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
-    body { max-width: 76rem; margin: 2rem auto; padding: 0 1rem; }
-    pre { overflow: auto; white-space: pre; padding: 1rem; border: 1px solid #8886; border-radius: .5rem; max-height: 65vh; }
-    button { padding: .65rem 1rem; font: inherit; margin-right: .5rem; }
-    progress { width: min(100%, 36rem); height: 1rem; }
-    [data-state="pass"] { color: #16803c; } [data-state="fail"] { color: #c33; }
-  </style>
-</head>
-<body>
-  <main>
-    <h1>RustMind complete WebGPU profiling suite</h1>
-    <p>Run the complete matrix or isolate one workload. Each run uses a fresh WebGPU backend and reports outstanding buffer leases after the selected workload has cleaned up.</p>
-    <label for="profile">Workload</label>
-    <select id="profile">
-      <option value="">Complete suite (all 20 workloads)</option>
-      <optgroup label="Inference">
-        <option>sequence-16</option><option>sequence-64</option><option>sequence-128</option><option>sequence-256</option>
-        <option>model-small</option><option>model-medium</option><option>model-large</option>
-      </optgroup>
-      <optgroup label="Training">
-        <option>training-batch-b1-s64</option><option>training-batch-b2-s64</option><option>training-batch-b4-s64</option><option>training-batch-b8-s64</option>
-        <option>training-sequence-b1-s16</option><option>training-sequence-b1-s64</option><option>training-sequence-b1-s128</option><option>training-sequence-b1-s256</option>
-        <option>training-model-medium</option><option>training-model-large</option>
-      </optgroup>
-      <optgroup label="Device-resident training">
-        <option>device-training-small</option><option>device-training-medium</option><option>device-training-large</option>
-      </optgroup>
-    </select>
-    <button id="run" type="button">Run complete suite</button>
-    <button id="cancel" type="button" disabled>Cancel</button>
-    <p id="status" role="status" aria-live="polite">Ready</p>
-    <progress id="progress" value="0" max="20" aria-label="Completed profiling workloads"></progress>
-    <pre id="report">No report yet.</pre>
-  </main>
-  <script type="module">
-    const runButton = document.querySelector('#run');
-    const profileSelect = document.querySelector('#profile');
-    const cancelButton = document.querySelector('#cancel');
-    profileSelect.addEventListener('change', () => {
-      runButton.textContent = profileSelect.value === '' ? 'Run complete suite' : 'Run selected workload';
-    });
-    const status = document.querySelector('#status');
-    const progress = document.querySelector('#progress');
-    const output = document.querySelector('#report');
-    let activeWorker = null;
-    let reportUrl = null;
-    let activeWorkerUrl = null;
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RustMind complete WebGPU profiling suite</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font:
+          16px/1.5 system-ui,
+          sans-serif;
+      }
+      body {
+        max-width: 76rem;
+        margin: 2rem auto;
+        padding: 0 1rem;
+      }
+      pre {
+        overflow: auto;
+        white-space: pre;
+        padding: 1rem;
+        border: 1px solid #8886;
+        border-radius: 0.5rem;
+        max-height: 65vh;
+      }
+      button {
+        padding: 0.65rem 1rem;
+        font: inherit;
+        margin-right: 0.5rem;
+      }
+      progress {
+        width: min(100%, 36rem);
+        height: 1rem;
+      }
+      [data-state='pass'] {
+        color: #16803c;
+      }
+      [data-state='fail'] {
+        color: #c33;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>RustMind complete WebGPU profiling suite</h1>
+      <p>
+        Run the complete matrix or isolate one workload. Each run uses a fresh WebGPU backend and reports
+        outstanding buffer leases after the selected workload has cleaned up.
+      </p>
+      <label for="profile">Workload</label>
+      <select id="profile">
+        <option value="">Complete suite (all 20 workloads)</option>
+        <optgroup label="Inference">
+          <option>sequence-16</option>
+          <option>sequence-64</option>
+          <option>sequence-128</option>
+          <option>sequence-256</option>
+          <option>model-small</option>
+          <option>model-medium</option>
+          <option>model-large</option>
+        </optgroup>
+        <optgroup label="Training">
+          <option>training-batch-b1-s64</option>
+          <option>training-batch-b2-s64</option>
+          <option>training-batch-b4-s64</option>
+          <option>training-batch-b8-s64</option>
+          <option>training-sequence-b1-s16</option>
+          <option>training-sequence-b1-s64</option>
+          <option>training-sequence-b1-s128</option>
+          <option>training-sequence-b1-s256</option>
+          <option>training-model-medium</option>
+          <option>training-model-large</option>
+        </optgroup>
+        <optgroup label="Device-resident training">
+          <option>device-training-small</option>
+          <option>device-training-medium</option>
+          <option>device-training-large</option>
+        </optgroup>
+      </select>
+      <button id="run" type="button">Run complete suite</button>
+      <button id="cancel" type="button" disabled>Cancel</button>
+      <p id="status" role="status" aria-live="polite">Ready</p>
+      <progress id="progress" value="0" max="20" aria-label="Completed profiling workloads"></progress>
+      <pre id="report">No report yet.</pre>
+    </main>
+    <script type="module">
+      const runButton = document.querySelector('#run');
+      const profileSelect = document.querySelector('#profile');
+      const cancelButton = document.querySelector('#cancel');
+      profileSelect.addEventListener('change', () => {
+        runButton.textContent = profileSelect.value === '' ? 'Run complete suite' : 'Run selected workload';
+      });
+      const status = document.querySelector('#status');
+      const progress = document.querySelector('#progress');
+      const output = document.querySelector('#report');
+      let activeWorker = null;
+      let reportUrl = null;
+      let activeWorkerUrl = null;
 
-    function clearDownload() {
-      if (reportUrl !== null) URL.revokeObjectURL(reportUrl);
-      reportUrl = null;
-      document.querySelector('#download-report')?.remove();
-    }
-
-    function finish() {
-      activeWorker?.terminate();
-      activeWorker = null;
-      runButton.disabled = false;
-      cancelButton.disabled = true;
-    }
-
-    function showReport(report) {
-      const json = JSON.stringify(report, null, 2);
-      output.textContent = json;
-      status.dataset.state = report.status === 'passed' ? 'pass' : 'fail';
-      status.textContent = `Finished: ${report.status}. ${report.failures?.length ?? 0} failed profiles.`;
-      const blob = new Blob([json], { type: 'application/json' });
-      reportUrl = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.id = 'download-report';
-      link.href = reportUrl;
-      link.download = report.selectedProfile
-        ? `rustmind-${report.selectedProfile}-profile.json`
-        : 'rustmind-complete-profile.json';
-      link.textContent = 'Download JSON report';
-      output.before(link);
-    }
-
-    runButton.addEventListener('click', () => {
-      if (activeWorker !== null) return;
-      clearDownload();
-      output.textContent = 'Waiting for the profiling worker…';
-      status.dataset.state = '';
-      status.textContent = 'Starting worker…';
-      progress.max = 20;
-      progress.value = 0;
-      runButton.disabled = true;
-      cancelButton.disabled = false;
-
-      try {
-        activeWorkerUrl = new URL('../dist/examples/webgpu-profile-worker.js', document.baseURI);
-        activeWorker = new Worker(activeWorkerUrl, {
-          type: 'module',
-          name: 'rustmind-webgpu-profiler',
-        });
-      } catch (error) {
-        finish();
-        status.dataset.state = 'fail';
-        status.textContent = 'Could not create profiling worker.';
-        output.textContent = error instanceof Error ? error.stack ?? error.message : String(error);
-        return;
+      function clearDownload() {
+        if (reportUrl !== null) URL.revokeObjectURL(reportUrl);
+        reportUrl = null;
+        document.querySelector('#download-report')?.remove();
       }
 
-      activeWorker.addEventListener('message', (event) => {
-        const message = event.data;
-        if (message?.type === 'progress') {
-          const item = message.progress;
-          progress.max = item.totalProfiles;
-          progress.value = item.completedProfiles;
-          status.textContent = item.status === 'running'
-            ? `Running ${item.profile} · ${item.completedProfiles + 1}/${item.totalProfiles} workloads complete`
-            : `${item.status === 'failed' ? 'Failed' : 'Completed'} ${item.profile} · ${item.completedProfiles}/${item.totalProfiles}`;
-          if (item.error) output.textContent = `${item.profile}: ${item.error}`;
-          return;
-        }
-        if (message?.type === 'result') {
-          showReport(message.report);
-          finish();
-          return;
-        }
-        if (message?.type === 'error') {
+      function finish() {
+        activeWorker?.terminate();
+        activeWorker = null;
+        runButton.disabled = false;
+        cancelButton.disabled = true;
+      }
+
+      function showReport(report) {
+        const json = JSON.stringify(report, null, 2);
+        output.textContent = json;
+        status.dataset.state = report.status === 'passed' ? 'pass' : 'fail';
+        status.textContent = `Finished: ${report.status}. ${report.failures?.length ?? 0} failed profiles.`;
+        const blob = new Blob([json], { type: 'application/json' });
+        reportUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.id = 'download-report';
+        link.href = reportUrl;
+        link.download = report.selectedProfile
+          ? `rustmind-${report.selectedProfile}-profile.json`
+          : 'rustmind-complete-profile.json';
+        link.textContent = 'Download JSON report';
+        output.before(link);
+      }
+
+      runButton.addEventListener('click', () => {
+        if (activeWorker !== null) return;
+        clearDownload();
+        output.textContent = 'Waiting for the profiling worker…';
+        status.dataset.state = '';
+        status.textContent = 'Starting worker…';
+        progress.max = 20;
+        progress.value = 0;
+        runButton.disabled = true;
+        cancelButton.disabled = false;
+
+        try {
+          activeWorkerUrl = new URL('../dist/examples/webgpu-profile-worker.js', document.baseURI);
+          activeWorker = new Worker(activeWorkerUrl, {
+            type: 'module',
+            name: 'rustmind-webgpu-profiler',
+          });
+        } catch (error) {
           finish();
           status.dataset.state = 'fail';
-          status.textContent = 'Profiling failed.';
-          output.textContent = message.stack ?? message.message;
+          status.textContent = 'Could not create profiling worker.';
+          output.textContent = error instanceof Error ? (error.stack ?? error.message) : String(error);
+          return;
         }
+
+        activeWorker.addEventListener('message', (event) => {
+          const message = event.data;
+          if (message?.type === 'progress') {
+            const item = message.progress;
+            progress.max = item.totalProfiles;
+            progress.value = item.completedProfiles;
+            status.textContent =
+              item.status === 'running'
+                ? `Running ${item.profile} · ${item.completedProfiles + 1}/${item.totalProfiles} workloads complete`
+                : `${item.status === 'failed' ? 'Failed' : 'Completed'} ${item.profile} · ${item.completedProfiles}/${item.totalProfiles}`;
+            if (item.error) output.textContent = `${item.profile}: ${item.error}`;
+            return;
+          }
+          if (message?.type === 'result') {
+            showReport(message.report);
+            finish();
+            return;
+          }
+          if (message?.type === 'error') {
+            finish();
+            status.dataset.state = 'fail';
+            status.textContent = 'Profiling failed.';
+            output.textContent = message.stack ?? message.message;
+          }
+        });
+
+        activeWorker.addEventListener('error', (event) => {
+          finish();
+          status.dataset.state = 'fail';
+          status.textContent = 'Profiling worker crashed.';
+          const details = [
+            event.message ||
+              event.error?.stack ||
+              event.error?.message ||
+              'The browser supplied no error message.',
+            event.filename ? `File: ${event.filename}` : null,
+            event.lineno ? `Line: ${event.lineno}` : null,
+            event.colno ? `Column: ${event.colno}` : null,
+            activeWorkerUrl ? `Worker URL: ${activeWorkerUrl.href}` : null,
+          ].filter(Boolean);
+          output.textContent = details.join('\n');
+        });
+        activeWorker.addEventListener('messageerror', () => {
+          finish();
+          status.dataset.state = 'fail';
+          status.textContent = 'Could not receive profiling worker message.';
+          output.textContent = `The worker sent a message that could not be deserialized. Worker URL: ${activeWorkerUrl?.href ?? 'unknown'}`;
+        });
+        const profile = profileSelect.value;
+        activeWorker.postMessage(profile === '' ? { type: 'run' } : { type: 'run', profile });
       });
 
-      activeWorker.addEventListener('error', (event) => {
+      cancelButton.addEventListener('click', () => {
+        if (activeWorker === null) return;
         finish();
-        status.dataset.state = 'fail';
-        status.textContent = 'Profiling worker crashed.';
-        const details = [
-          event.message || event.error?.stack || event.error?.message || 'The browser supplied no error message.',
-          event.filename ? `File: ${event.filename}` : null,
-          event.lineno ? `Line: ${event.lineno}` : null,
-          event.colno ? `Column: ${event.colno}` : null,
-          activeWorkerUrl ? `Worker URL: ${activeWorkerUrl.href}` : null,
-        ].filter(Boolean);
-        output.textContent = details.join('\n');
+        status.dataset.state = '';
+        status.textContent = 'Cancelled. The profiling worker was terminated; no partial report was saved.';
+        output.textContent = 'Run the complete profile again when ready.';
       });
-      activeWorker.addEventListener('messageerror', () => {
-        finish();
-        status.dataset.state = 'fail';
-        status.textContent = 'Could not receive profiling worker message.';
-        output.textContent = `The worker sent a message that could not be deserialized. Worker URL: ${activeWorkerUrl?.href ?? 'unknown'}`;
-      });
-      const profile = profileSelect.value;
-      activeWorker.postMessage(profile === '' ? { type: 'run' } : { type: 'run', profile });
-    });
-
-    cancelButton.addEventListener('click', () => {
-      if (activeWorker === null) return;
-      finish();
-      status.dataset.state = '';
-      status.textContent = 'Cancelled. The profiling worker was terminated; no partial report was saved.';
-      output.textContent = 'Run the complete profile again when ready.';
-    });
-  </script>
-</body>
+    </script>
+  </body>
 </html>

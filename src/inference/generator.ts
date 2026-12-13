@@ -141,9 +141,7 @@ export class Generator {
           resident = await WebGPUResidentDecoder.create(this.model, residentBackend);
           logits = await resident.prefill(Int32Array.from(context));
         } else {
-          logits = (await this.model.prefillKVCacheAsync(
-            Int32Array.from(context), cache, backend,
-          )).data;
+          logits = (await this.model.prefillKVCacheAsync(Int32Array.from(context), cache, backend)).data;
         }
 
         const random = new Random(options.seed ?? 0x47454e45);
@@ -167,9 +165,8 @@ export class Generator {
                 logits = await resident.prefill(Int32Array.from(context));
               } else {
                 cache = this.model.createKVCache();
-                logits = (await this.model.prefillKVCacheAsync(
-                  Int32Array.from(context), cache, backend,
-                )).data;
+                logits = (await this.model.prefillKVCacheAsync(Int32Array.from(context), cache, backend))
+                  .data;
               }
             } else if (resident !== undefined) {
               logits = await resident.decode(next, context.length - 1);
@@ -193,8 +190,9 @@ export class Generator {
 
   private isGpuResidentBackend(backend: AsyncMathBackend): backend is AsyncMathBackend & GpuResidentBackend {
     const candidate = backend as AsyncMathBackend & Partial<GpuResidentBackend>;
-    return typeof candidate.createGpuTensor === 'function'
-      && typeof candidate.createCommandBatch === 'function';
+    return (
+      typeof candidate.createGpuTensor === 'function' && typeof candidate.createCommandBatch === 'function'
+    );
   }
 
   private validateOptions(options: GenerationOptions): void {
@@ -226,11 +224,15 @@ export class Generator {
     for (let step = 0; step < options.maxNewTokens; step += 1) {
       const context = [...promptTokens, ...generated].slice(-contextLimit);
       const input = Int32Array.from(context);
-      const logits = await this.model.forwardAsync(input, {
-        batchSize: 1,
-        sequenceLength: input.length,
-        trackGradients: false,
-      }, backend);
+      const logits = await this.model.forwardAsync(
+        input,
+        {
+          batchSize: 1,
+          sequenceLength: input.length,
+          trackGradients: false,
+        },
+        backend,
+      );
       const vocabularySize = this.model.config.vocabSize;
       const lastOffset = (input.length - 1) * vocabularySize;
       const next = sampleNextToken(
@@ -253,5 +255,4 @@ export class Generator {
       generatedTokens: generated.length,
     };
   }
-
 }

@@ -13,8 +13,21 @@ export type BackwardFunction = (gradient: Float32Array) => void;
 export type AsyncBackwardFunction = (gradient: Float32Array) => Promise<void>;
 
 export interface AsyncMathBackend {
-  matmul(left: Float32Array, right: Float32Array, rows: number, inner: number, columns: number): Promise<Float32Array>;
-  batchedMatmul(left: Float32Array, right: Float32Array, batchCount: number, rows: number, inner: number, columns: number): Promise<Float32Array>;
+  matmul(
+    left: Float32Array,
+    right: Float32Array,
+    rows: number,
+    inner: number,
+    columns: number,
+  ): Promise<Float32Array>;
+  batchedMatmul(
+    left: Float32Array,
+    right: Float32Array,
+    batchCount: number,
+    rows: number,
+    inner: number,
+    columns: number,
+  ): Promise<Float32Array>;
   /** Optional batched matmul where the right operand has a fixed row/batch stride. */
   batchedMatmulRightStrided?(
     left: Float32Array,
@@ -28,7 +41,14 @@ export interface AsyncMathBackend {
   ): Promise<Float32Array>;
   softmax(input: Float32Array, rows: number, width: number): Promise<Float32Array>;
   gelu(input: Float32Array): Promise<Float32Array>;
-  layerNorm(input: Float32Array, gamma: Float32Array, beta: Float32Array, rows: number, width: number, epsilon?: number): Promise<Float32Array>;
+  layerNorm(
+    input: Float32Array,
+    gamma: Float32Array,
+    beta: Float32Array,
+    rows: number,
+    width: number,
+    epsilon?: number,
+  ): Promise<Float32Array>;
 }
 
 interface Operation {
@@ -91,9 +111,8 @@ export class Tensor {
       throw new RangeError(`Data length ${data.length} does not match shape [${shape}]`);
     }
 
-    this.data = data instanceof Float32Array
-      ? options.copy === true ? data.slice() : data
-      : Float32Array.from(data);
+    this.data =
+      data instanceof Float32Array ? (options.copy === true ? data.slice() : data) : Float32Array.from(data);
     this.shape = Object.freeze([...shape]);
     this.requiresGrad = options.requiresGrad ?? false;
   }
@@ -280,8 +299,9 @@ export class Tensor {
 
     assertFinite(output, 'neg output');
 
-    return new Tensor(output, this.shape, { requiresGrad: Tensor.shouldTrack(this) })
-      .setOperation([this], (gradient) => {
+    return new Tensor(output, this.shape, { requiresGrad: Tensor.shouldTrack(this) }).setOperation(
+      [this],
+      (gradient) => {
         const result = new Float32Array(this.size);
 
         for (let index = 0; index < this.size; index += 1) {
@@ -289,7 +309,8 @@ export class Tensor {
         }
 
         accumulate(this, result);
-      });
+      },
+    );
   }
 
   exp(): Tensor {
@@ -301,8 +322,9 @@ export class Tensor {
 
     assertFinite(output, 'exp output');
 
-    return new Tensor(output, this.shape, { requiresGrad: Tensor.shouldTrack(this) })
-      .setOperation([this], (gradient) => {
+    return new Tensor(output, this.shape, { requiresGrad: Tensor.shouldTrack(this) }).setOperation(
+      [this],
+      (gradient) => {
         const result = new Float32Array(this.size);
 
         for (let index = 0; index < this.size; index += 1) {
@@ -310,7 +332,8 @@ export class Tensor {
         }
 
         accumulate(this, result);
-      });
+      },
+    );
   }
 
   log(): Tensor {
@@ -328,8 +351,9 @@ export class Tensor {
 
     assertFinite(output, 'log output');
 
-    return new Tensor(output, this.shape, { requiresGrad: Tensor.shouldTrack(this) })
-      .setOperation([this], (gradient) => {
+    return new Tensor(output, this.shape, { requiresGrad: Tensor.shouldTrack(this) }).setOperation(
+      [this],
+      (gradient) => {
         const result = new Float32Array(this.size);
 
         for (let index = 0; index < this.size; index += 1) {
@@ -337,7 +361,8 @@ export class Tensor {
         }
 
         accumulate(this, result);
-      });
+      },
+    );
   }
 
   sum(): Tensor {
@@ -351,12 +376,14 @@ export class Tensor {
       throw new RangeError('sum produced a non-finite result');
     }
 
-    return new Tensor([total], [], { requiresGrad: Tensor.shouldTrack(this) })
-      .setOperation([this], (gradient) => {
+    return new Tensor([total], [], { requiresGrad: Tensor.shouldTrack(this) }).setOperation(
+      [this],
+      (gradient) => {
         const result = new Float32Array(this.size);
         result.fill(gradient[0]!);
         accumulate(this, result);
-      });
+      },
+    );
   }
 
   mean(): Tensor {
@@ -368,8 +395,10 @@ export class Tensor {
       throw new RangeError(`Cannot reshape [${this.shape}] to [${shape}]`);
     }
 
-    return new Tensor(this.data, shape, { requiresGrad: Tensor.shouldTrack(this) })
-      .setOperation([this], (gradient) => accumulate(this, gradient));
+    return new Tensor(this.data, shape, { requiresGrad: Tensor.shouldTrack(this) }).setOperation(
+      [this],
+      (gradient) => accumulate(this, gradient),
+    );
   }
 
   permute(axes: readonly number[]): Tensor {
@@ -402,8 +431,9 @@ export class Tensor {
       output[index] = this.data[ravelIndex(inputCoordinates, this.shape)]!;
     }
 
-    return new Tensor(output, outputShape, { requiresGrad: Tensor.shouldTrack(this) })
-      .setOperation([this], (gradient) => {
+    return new Tensor(output, outputShape, { requiresGrad: Tensor.shouldTrack(this) }).setOperation(
+      [this],
+      (gradient) => {
         const result = new Float32Array(this.size);
 
         for (let index = 0; index < gradient.length; index += 1) {
@@ -418,7 +448,8 @@ export class Tensor {
         }
 
         accumulate(this, result);
-      });
+      },
+    );
   }
 
   transpose(): Tensor {
@@ -436,7 +467,13 @@ export class Tensor {
 
     const lastDimension = this.shape[this.shape.length - 1]!;
 
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > lastDimension) {
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end <= start ||
+      end > lastDimension
+    ) {
       throw new RangeError(`Invalid last-dimension slice [${start}, ${end}) for size ${lastDimension}`);
     }
 
@@ -451,19 +488,18 @@ export class Tensor {
 
     const outputShape = [...this.shape.slice(0, -1), width];
 
-    return new Tensor(output, outputShape, { requiresGrad: Tensor.shouldTrack(this) })
-      .setOperation([this], (gradient) => {
+    return new Tensor(output, outputShape, { requiresGrad: Tensor.shouldTrack(this) }).setOperation(
+      [this],
+      (gradient) => {
         const result = new Float32Array(this.size);
 
         for (let outer = 0; outer < outerSize; outer += 1) {
-          result.set(
-            gradient.subarray(outer * width, (outer + 1) * width),
-            outer * lastDimension + start,
-          );
+          result.set(gradient.subarray(outer * width, (outer + 1) * width), outer * lastDimension + start);
         }
 
         accumulate(this, result);
-      });
+      },
+    );
   }
 
   matmul(other: Tensor): Tensor {
@@ -527,21 +563,23 @@ export class Tensor {
       output.set(weight.data.subarray(index * dimension, (index + 1) * dimension), token * dimension);
     }
 
-    return new Tensor(output, [...indexShape, dimension], { requiresGrad: Tensor.shouldTrack(weight) })
-      .setOperation([weight], (gradient) => {
-        const result = new Float32Array(weight.size);
+    return new Tensor(output, [...indexShape, dimension], {
+      requiresGrad: Tensor.shouldTrack(weight),
+    }).setOperation([weight], (gradient) => {
+      const result = new Float32Array(weight.size);
 
-        for (let token = 0; token < indices.length; token += 1) {
-          const targetOffset = indices[token]! * dimension;
-          const sourceOffset = token * dimension;
+      for (let token = 0; token < indices.length; token += 1) {
+        const targetOffset = indices[token]! * dimension;
+        const sourceOffset = token * dimension;
 
-          for (let channel = 0; channel < dimension; channel += 1) {
-            result[targetOffset + channel] = result[targetOffset + channel]! + gradient[sourceOffset + channel]!;
-          }
+        for (let channel = 0; channel < dimension; channel += 1) {
+          result[targetOffset + channel] =
+            result[targetOffset + channel]! + gradient[sourceOffset + channel]!;
         }
+      }
 
-        accumulate(weight, result);
-      });
+      accumulate(weight, result);
+    });
   }
 }
 
@@ -583,10 +621,14 @@ function binaryOperation(
 
       for (let index = 0; index < outputSize; index += 1) {
         const b = right.data[rightOffsets[index]!]!;
-        const contribution = kind === 'add' ? gradient[index]!
-          : kind === 'sub' ? gradient[index]!
-          : kind === 'mul' ? gradient[index]! * b
-          : gradient[index]! / b;
+        const contribution =
+          kind === 'add'
+            ? gradient[index]!
+            : kind === 'sub'
+              ? gradient[index]!
+              : kind === 'mul'
+                ? gradient[index]! * b
+                : gradient[index]! / b;
         result[leftOffsets[index]!] = result[leftOffsets[index]!]! + contribution;
       }
 
@@ -599,10 +641,14 @@ function binaryOperation(
       for (let index = 0; index < outputSize; index += 1) {
         const a = left.data[leftOffsets[index]!]!;
         const b = right.data[rightOffsets[index]!]!;
-        const contribution = kind === 'add' ? gradient[index]!
-          : kind === 'sub' ? -gradient[index]!
-          : kind === 'mul' ? gradient[index]! * a
-          : -gradient[index]! * a / (b * b);
+        const contribution =
+          kind === 'add'
+            ? gradient[index]!
+            : kind === 'sub'
+              ? -gradient[index]!
+              : kind === 'mul'
+                ? gradient[index]! * a
+                : (-gradient[index]! * a) / (b * b);
         result[rightOffsets[index]!] = result[rightOffsets[index]!]! + contribution;
       }
 
@@ -634,10 +680,7 @@ function transposeBatchedMatrices(
 
   for (let batch = 0; batch < batchCount; batch += 1) {
     const offset = batch * matrixSize;
-    output.set(
-      transposeMatrix(values.subarray(offset, offset + matrixSize), rows, columns),
-      offset,
-    );
+    output.set(transposeMatrix(values.subarray(offset, offset + matrixSize), rows, columns), offset);
   }
 
   return output;
@@ -734,9 +777,7 @@ export async function matmulAsync(
     const rightInner = right.shape[2]!;
     const columns = right.shape[3]!;
 
-    if (left.shape[0] !== right.shape[0]
-      || left.shape[1] !== right.shape[1]
-      || inner !== rightInner) {
+    if (left.shape[0] !== right.shape[0] || left.shape[1] !== right.shape[1] || inner !== rightInner) {
       throw new RangeError('Batched matmul requires matching batch dimensions and inner dimensions');
     }
 
@@ -768,7 +809,9 @@ export async function matmulAsync(
       }
     };
   } else {
-    throw new RangeError('Async matmul supports rank-2, rank-3 x rank-2, and matching rank-4 batched operands');
+    throw new RangeError(
+      'Async matmul supports rank-2, rank-3 x rank-2, and matching rank-4 batched operands',
+    );
   }
 
   if (output.length !== sizeOf(outputShape)) {
@@ -844,9 +887,9 @@ export async function geluAsync(
       const cubic = value + 0.044715 * value * value * value;
       const inner = sqrtTwoOverPi * cubic;
       const tanh = Math.tanh(inner);
-      const derivative = 0.5 * (1 + tanh)
-        + 0.5 * value * (1 - tanh * tanh) * sqrtTwoOverPi
-          * (1 + 3 * 0.044715 * value * value);
+      const derivative =
+        0.5 * (1 + tanh) +
+        0.5 * value * (1 - tanh * tanh) * sqrtTwoOverPi * (1 + 3 * 0.044715 * value * value);
       result[index] = gradient[index]! * derivative;
     }
 
@@ -869,8 +912,12 @@ export async function layerNormAsync(
   const width = input.shape[input.shape.length - 1]!;
   const rows = input.size / width;
 
-  if (gamma.shape.length !== 1 || beta.shape.length !== 1
-    || gamma.shape[0] !== width || beta.shape[0] !== width) {
+  if (
+    gamma.shape.length !== 1 ||
+    beta.shape.length !== 1 ||
+    gamma.shape[0] !== width ||
+    beta.shape[0] !== width
+  ) {
     throw new RangeError(`LayerNorm parameters must both have shape [${width}]`);
   }
 
@@ -926,8 +973,9 @@ export async function layerNormAsync(
       for (let column = 0; column < width; column += 1) {
         const normalized = (input.data[offset + column]! - mean) * inverseStandardDeviation;
         const scaled = gradient[offset + column]! * gamma.data[column]!;
-        gradientInput[offset + column] = inverseStandardDeviation / width
-          * (width * scaled - sumGradient - normalized * sumGradientNormalized);
+        gradientInput[offset + column] =
+          (inverseStandardDeviation / width) *
+          (width * scaled - sumGradient - normalized * sumGradientNormalized);
       }
     }
 
@@ -1029,12 +1077,14 @@ export function matmul(left: Tensor, right: Tensor): Tensor {
           for (let inner = 0; inner < k; inner += 1) {
             if (leftGradient !== undefined) {
               const index = leftOffset + row * k + inner;
-              leftGradient[index] = leftGradient[index]! + upstream * right.data[rightOffset + inner * n + column]!;
+              leftGradient[index] =
+                leftGradient[index]! + upstream * right.data[rightOffset + inner * n + column]!;
             }
 
             if (rightGradient !== undefined) {
               const index = rightOffset + inner * n + column;
-              rightGradient[index] = rightGradient[index]! + left.data[leftOffset + row * k + inner]! * upstream;
+              rightGradient[index] =
+                rightGradient[index]! + left.data[leftOffset + row * k + inner]! * upstream;
             }
           }
         }
@@ -1087,8 +1137,9 @@ export function softmax(input: Tensor): Tensor {
     }
   }
 
-  return new Tensor(output, input.shape, { requiresGrad: Tensor.shouldTrack(input) })
-    .setOperation([input], (gradient) => {
+  return new Tensor(output, input.shape, { requiresGrad: Tensor.shouldTrack(input) }).setOperation(
+    [input],
+    (gradient) => {
       const result = new Float32Array(input.size);
 
       for (let row = 0; row < rows; row += 1) {
@@ -1105,7 +1156,8 @@ export function softmax(input: Tensor): Tensor {
       }
 
       accumulate(input, result);
-    });
+    },
+  );
 }
 
 export function gelu(input: Tensor): Tensor {
@@ -1120,8 +1172,9 @@ export function gelu(input: Tensor): Tensor {
 
   assertFinite(output, 'GELU output');
 
-  return new Tensor(output, input.shape, { requiresGrad: Tensor.shouldTrack(input) })
-    .setOperation([input], (gradient) => {
+  return new Tensor(output, input.shape, { requiresGrad: Tensor.shouldTrack(input) }).setOperation(
+    [input],
+    (gradient) => {
       const result = new Float32Array(input.size);
 
       for (let index = 0; index < input.size; index += 1) {
@@ -1129,13 +1182,14 @@ export function gelu(input: Tensor): Tensor {
         const cubic = value + 0.044715 * value ** 3;
         const inner = coefficient * cubic;
         const tanh = Math.tanh(inner);
-        const derivative = 0.5 * (1 + tanh)
-          + 0.5 * value * (1 - tanh * tanh) * coefficient * (1 + 3 * 0.044715 * value ** 2);
+        const derivative =
+          0.5 * (1 + tanh) + 0.5 * value * (1 - tanh * tanh) * coefficient * (1 + 3 * 0.044715 * value ** 2);
         result[index] = gradient[index]! * derivative;
       }
 
       accumulate(input, result);
-    });
+    },
+  );
 }
 
 export function layerNorm(input: Tensor, gamma: Tensor, beta: Tensor, epsilon = 1e-5): Tensor {
@@ -1207,7 +1261,8 @@ export function layerNorm(input: Tensor, gamma: Tensor, beta: Tensor, epsilon = 
         sumDyXhat += dy * normalized[offset + column]!;
 
         if (gammaGradient !== undefined) {
-          gammaGradient[column] = gammaGradient[column]! + gradient[offset + column]! * normalized[offset + column]!;
+          gammaGradient[column] =
+            gammaGradient[column]! + gradient[offset + column]! * normalized[offset + column]!;
         }
 
         if (betaGradient !== undefined) {
@@ -1221,8 +1276,7 @@ export function layerNorm(input: Tensor, gamma: Tensor, beta: Tensor, epsilon = 
         for (let column = 0; column < width; column += 1) {
           const dy = gradient[offset + column]! * gamma.data[column]!;
           const xhat = normalized[offset + column]!;
-          inputGradient[offset + column] = (inv / width)
-            * (width * dy - sumDy - xhat * sumDyXhat);
+          inputGradient[offset + column] = (inv / width) * (width * dy - sumDy - xhat * sumDyXhat);
         }
       }
     }
@@ -1290,8 +1344,9 @@ export function crossEntropy(logits: Tensor, targets: Int32Array): Tensor {
 
   loss /= rows;
 
-  return new Tensor([loss], [], { requiresGrad: Tensor.shouldTrack(logits) })
-    .setOperation([logits], (gradient) => {
+  return new Tensor([loss], [], { requiresGrad: Tensor.shouldTrack(logits) }).setOperation(
+    [logits],
+    (gradient) => {
       const result = probabilities.slice();
 
       for (let row = 0; row < rows; row += 1) {
@@ -1299,10 +1354,11 @@ export function crossEntropy(logits: Tensor, targets: Int32Array): Tensor {
         result[offset + targets[row]!] = result[offset + targets[row]!]! - 1;
 
         for (let column = 0; column < vocabularySize; column += 1) {
-          result[offset + column] = result[offset + column]! * gradient[0]! / rows;
+          result[offset + column] = (result[offset + column]! * gradient[0]!) / rows;
         }
       }
 
       accumulate(logits, result);
-    });
+    },
+  );
 }
