@@ -18,7 +18,11 @@
     "prepare": "sh ./scripts/install-hooks.sh",
     "precommit": "pnpm check",
     "corpus:audit": "tsx scripts/audit-corpus.ts",
-    "experiment:cpu": "tsx examples/train-cpu.ts"
+    "experiment:cpu": "tsx examples/train-cpu.ts",
+    "demo:serve": "node scripts/serve-demo.mjs",
+    "release:check": "pnpm check && pnpm pack --dry-run",
+    "diagnose": "tsx scripts/diagnose.ts",
+    "diagnose:checkpoint": "tsx scripts/diagnose-checkpoint.ts"
   },
   "dependencies": {
     "@webgpu/types": "0.1.64"

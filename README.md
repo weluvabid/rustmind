@@ -49,7 +49,7 @@ Benchmarks were collected on a Mac Studio M4 Max using Chrome 160 and an Apple M
 
 GPU-resident KV-cached inference generated 16 tokens from a 256-token prompt in 26.3 ms, compared with 2,151.1 ms for full-context reference generation. All seven inference profiles produced exact reference/cached token matches.
 
-A reproducible 250-step CPU training run on the 28-document corpus reduced validation loss from 5.6129 to 2.9903 and validation perplexity from 273.95 to 19.89. The run processed 15,150 training tokens and 4,513 validation tokens with a 35,840-parameter model. See [the benchmark report](docs/benchmarks.md) for the run details and the full WebGPU training and inference matrices.
+A historical reproducible 250-step CPU training run on the original 28-document corpus reduced validation loss from 5.6129 to 2.9903 and validation perplexity from 273.95 to 19.89. The run processed 15,150 training tokens and 4,513 validation tokens with a 35,840-parameter model. The current corpus has since expanded to 61 training documents, 20 validation documents and 34 held-out questions; the historical metric is retained as a fixed baseline, not presented as a measurement on the expanded data. See [the benchmark report](docs/benchmarks.md) for the run details and the full WebGPU training and inference matrices.
 
 ## Requirements
 
@@ -86,6 +86,19 @@ pnpm experiment:cpu -- 250
 
 The benchmark reports the runtime, random seed, CPU matrix multiplication latency, model parameter count, training-step loss, gradient norm, elapsed time and throughput.
 
+## Run the browser training demo
+
+Build the TypeScript modules and start the repository's static demo server:
+
+```bash
+pnpm build
+pnpm demo:serve
+```
+
+Open `http://127.0.0.1:4173/`. The page creates a dedicated module worker that owns the model, WebGPU device, training loop and checkpoint store. The main thread receives step metrics, can request cancellation between training steps, and can ask the worker to generate text or save/restore a checkpoint. Checkpoints stay in the browser's IndexedDB; no hosted model or inference API is used. The default demo model is intentionally small so the workflow can be exercised on a typical WebGPU device.
+
+The held-out evaluation button runs greedy generation for every test question and reports macro question coverage, micro concept coverage and missing rubric phrases. The evaluator is a deterministic lexical baseline: it does not establish semantic correctness and can under-score paraphrases or be gamed by keyword stuffing. The held-out question set is a repeatable regression signal, not a generalization benchmark for broad language understanding.
+
 ## Run the WebGPU smoke test
 
 Serve the repository through a secure context:
@@ -118,7 +131,7 @@ src/
 
 tests/            Numerical, gradient, unit and integration tests
 benchmarks/       CPU benchmark entrypoint
-examples/         CPU/WebGPU training examples and GPU smoke page
+examples/         Worker-based browser demo, CPU/WebGPU training examples and GPU diagnostics
 ```
 
 ## Design decisions
@@ -129,3 +142,58 @@ examples/         CPU/WebGPU training examples and GPU smoke page
 - CPU tensor operations provide the reference implementation.
 - WebGPU kernels provide GPU execution for the implemented operations.
 - The core library exposes a framework-independent API.
+
+## Training diagnostics
+
+Run the deterministic CPU-reference diagnostic harness before changing the model, optimizer, tokenizer, or corpus:
+
+```bash
+pnpm diagnose
+```
+
+It writes `experiments/results/diagnostics.json` and exits non-zero if a required invariant fails. The report includes tokenizer round trips, corpus/token counts, next-token batch alignment, finite forward logits, per-parameter gradient coverage, optimizer parameter mutation, a fixed-batch tiny-corpus overfit experiment, greedy/sampled generation, KV-cache parity, validation loss, and checkpoint round-trip integrity.
+
+The overfit experiment defaults to 300 repeated updates on one fixed sequence. To change its budget without editing source:
+
+```bash
+RUSTMIND_DIAGNOSTIC_STEPS=600 pnpm diagnose
+```
+
+This harness intentionally uses the CPU reference implementation and a fresh tiny model for the overfit test. It does not mutate the browser demo's in-memory model or diagnose a previously trained WebGPU checkpoint. A passing CPU report validates the reference training path; it does not establish WebGPU parity or semantic language quality. Keep the full report when comparing code changes because it includes seeds, model dimensions, intermediate overfit losses, and generated samples.
+
+
+### Export and inspect a trained browser checkpoint
+
+In the browser demo, select an existing saved checkpoint under **Checkpoints** and choose **Export selected**. This downloads a portable `.rmckpt` file containing model weights, optimizer moments, training step, random-generator state, and model/trainer configuration. Export reads the saved IndexedDB record and does not modify or restore it.
+
+Inspect that exact checkpoint locally (CPU-side diagnostics; the checkpoint is read-only):
+
+```bash
+pnpm diagnose:checkpoint -- ./rustmind-demo.rmckpt
+```
+
+An optional second argument selects the JSON report path:
+
+```bash
+pnpm diagnose:checkpoint -- ./rustmind-demo.rmckpt ./experiments/results/checkpoint-23k.json
+```
+
+The report includes checkpoint metadata, training/validation loss on the current repository corpus, parameter statistics, and deterministic greedy samples with token IDs and malformed UTF-8/control-character counts. The diagnostic does not train or mutate the imported model. CPU metrics are not a CPU/WebGPU parity test.
+
+## Training diagnostics
+
+Run the deterministic CPU-reference diagnostic harness before changing the model, optimizer, tokenizer, or corpus:
+
+```bash
+pnpm diagnose
+```
+
+It writes `experiments/results/diagnostics.json` and exits non-zero if a required invariant fails. The report includes tokenizer round trips, corpus/token counts, next-token batch alignment, finite forward logits, per-parameter gradient coverage, optimizer parameter mutation, a fixed-batch tiny-corpus overfit experiment, greedy/sampled generation, KV-cache parity, validation loss, and checkpoint round-trip integrity.
+
+The overfit experiment defaults to 300 repeated updates on one fixed sequence. To change its budget without editing source:
+
+```bash
+RUSTMIND_DIAGNOSTIC_STEPS=600 pnpm diagnose
+```
+
+This harness intentionally uses the CPU reference implementation and a fresh tiny model for the overfit test. It does not mutate the browser demo's in-memory model or diagnose a previously trained WebGPU checkpoint. A passing CPU report validates the reference training path; it does not establish WebGPU parity or semantic language quality. Keep the full report when comparing code changes because it includes seeds, model dimensions, intermediate overfit losses, and generated samples.
