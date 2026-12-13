@@ -1,5 +1,6 @@
 import { GpuBufferPool } from './buffer-pool.js';
 import { GpuTensor } from './gpu-tensor.js';
+import { createDimensionsBuffer, type PipelineProvider, type ProfileEvent } from './command-batch-support.js';
 import {
   ADD_SHADER,
   BROADCAST_SCALAR_SHADER,
@@ -34,30 +35,6 @@ import {
   QKV_GRADIENT_MERGE_SHADER,
   QKV_SPLIT_SHADER,
 } from './shaders.js';
-
-type PipelineProvider = (name: string, shader: string) => Promise<GPUComputePipeline>;
-type ProfileEvent = {
-  readonly kind: 'upload' | 'readback-copy' | 'map-wait';
-  readonly label: string;
-  readonly durationMilliseconds: number;
-  readonly bytes?: number;
-};
-
-function dimensionsBuffer(device: GPUDevice, pool: GpuBufferPool, values: ArrayBufferView): GPUBuffer {
-  const bytes = values.buffer.slice(values.byteOffset, values.byteOffset + values.byteLength) as ArrayBuffer;
-  const buffer = pool.acquire(
-    values.byteLength,
-    GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    'command-batch-uniform',
-  );
-  try {
-    device.queue.writeBuffer(buffer, 0, bytes);
-    return buffer;
-  } catch (error) {
-    pool.release(buffer);
-    throw error;
-  }
-}
 
 /**
  * Encodes multiple dependent compute operations into one command buffer.
@@ -1591,7 +1568,7 @@ export class WebGPUCommandBatch {
   }
 
   private uniform(values: ArrayBufferView): GPUBuffer {
-    const buffer = dimensionsBuffer(this.device, this.pool, values);
+    const buffer = createDimensionsBuffer(this.device, this.pool, values);
     this.uniforms.push(buffer);
     return buffer;
   }
