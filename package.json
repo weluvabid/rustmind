@@ -28,7 +28,7 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "@webgpu/types": "0.1.64"
+    "@webgpu/types": "0.1.74"
   },
   "devDependencies": {
     "@types/node": "22.15.30",
